@@ -12,6 +12,14 @@ import { notifyCustomerConfirmation, notifyOwnerNewOrder } from "../lib/notify.j
 
 export const publicRouter = Router();
 
+/** clientKey -> order code, kept 30 minutes (one server instance is enough for this). */
+const recentKeys = new Map<string, { code: string; at: number }>();
+function rememberKey(key: string, code: string) {
+  const now = Date.now();
+  recentKeys.set(key, { code, at: now });
+  if (recentKeys.size > 5000) for (const [k, v] of recentKeys) if (now - v.at > 30 * 60_000) recentKeys.delete(k);
+}
+
 /** Menu for the web store. */
 publicRouter.get("/shops/:slug/menu", async (req, res) => {
   const shop = await repo.getShopBySlug(req.params.slug);
@@ -71,6 +79,7 @@ const OrderBody = z.object({
   lat: z.number().min(-90).max(90).optional().nullable(),
   lng: z.number().min(-180).max(180).optional().nullable(),
   paymentMethod: z.enum(["cash", "upi"]).optional(),
+  clientKey: z.string().regex(/^[a-zA-Z0-9-]{8,64}$/).optional(), // same key = same order (safe retries)
   website: z.string().optional(), // honeypot: hidden field real people leave empty
   items: z
     .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int() }))
@@ -87,6 +96,12 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
   const parsed = OrderBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid order" });
   const body = parsed.data;
+  // Retried request (double tap, network drop): return the order we already created.
+  const seen = body.clientKey ? recentKeys.get(`${shop.id}:${body.clientKey}`) : undefined;
+  if (seen && Date.now() - seen.at < 30 * 60_000) {
+    const existing = await repo.getOrderByCode(seen.code);
+    if (existing) return res.status(200).json(publicOrder(existing, shop));
+  }
   if (body.website) return res.status(400).json({ error: "Invalid order" }); // bot filled the hidden field
 
   // Spam protection: max 20 orders per 10 min from one network, 5 per 10 min per phone number.
@@ -150,6 +165,7 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
     priced.lines,
   );
 
+  if (body.clientKey) rememberKey(`${shop.id}:${body.clientKey}`, order.code);
   repo.touchContact(shop.id, customerPhone, { name: body.customerName }).catch((e) => console.error(e));
 
   // Notifications must never break order placement.
@@ -159,8 +175,9 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
   res.status(201).json(publicOrder(order, shop));
 });
 
-/** Order tracking page. */
+/** Order tracking page. Rate-limited: order codes are short, so nobody can scan through them. */
 publicRouter.get("/orders/:code", async (req, res) => {
+  if (!hit(`track:${req.ip}`, 120, 10 * 60_000)) return res.status(429).json({ error: "Too many requests. Please wait a minute." });
   const order = await repo.getOrderByCode(req.params.code.toUpperCase());
   if (!order) return res.status(404).json({ error: "Order not found" });
   res.json(publicOrder(order, order.shop));

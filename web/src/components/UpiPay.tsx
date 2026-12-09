@@ -49,6 +49,9 @@ export default function UpiPay({ order, onUpdate }: { order: PublicOrder; onUpda
         📱 Pay {amount} now
       </a>
       <p className="muted center" style={{ fontSize: ".8rem", margin: "6px 0" }}>Opens GPay / PhonePe / Paytm / BHIM with the amount filled in.</p>
+      <p className="muted" style={{ fontSize: ".78rem", margin: "0 0 8px" }}>
+        App says “bank limit” or won't open? Scan the QR below from your UPI app, or copy the UPI ID and pay {amount} by hand. Nothing is charged when it fails.
+      </p>
       {qr && (
         <details>
           <summary style={{ cursor: "pointer" }}>Ordering on a computer? Scan this QR with your phone</summary>
