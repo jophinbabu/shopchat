@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, lt, sql } from "drizzle-orm";
 import { db, schema } from "./db.js";
 
 const { shops, categories, items, itemVariants, orders, orderItems, contacts, sessions, loginCodes, riders } = schema;
@@ -15,12 +15,77 @@ export interface ItemInput {
   description?: string | null;
   price?: number | null;
   photoUrl?: string | null;
+  stockQty?: number | null;
+  leadHours?: number;
+  foodType?: string | null;
+  tags?: string[];
   isAvailable?: boolean;
   variants: { name: string; price: number }[];
 }
+const tagText = (t?: string[]) => (t?.length ? [...new Set(t)].join(",") : null);
 
 // ---------- shops ----------
 export const getShopBySlug = (slug: string) => db.query.shops.findFirst({ where: eq(shops.slug, slug) });
+export const getShopById = (id: number) => db.query.shops.findFirst({ where: eq(shops.id, id) });
+export const shopsByOwner = (phone: string) =>
+  db.query.shops.findMany({ where: and(eq(shops.ownerPhone, phone), sql`${shops.status} != 'pending'`), orderBy: [asc(shops.id)] });
+export const allActiveShops = () => db.query.shops.findMany({ where: eq(shops.status, "active") });
+
+/** "Amma's Kitchen" -> "ammas-kitchen" (adds -2, -3… when taken). */
+export async function uniqueSlug(name: string) {
+  const base = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9\s-]/g, "").trim().replace(/[\s-]+/g, "-").slice(0, 40).replace(/-+$/, "") || "shop";
+  const reserved = new Set(["admin", "api", "start", "platform", "login", "s", "o", "uploads", "webhook", "privacy"]);
+  for (let i = 1; i < 500; i++) {
+    const slug = i === 1 ? base : `${base}-${i}`;
+    if (!reserved.has(slug) && !(await getShopBySlug(slug))) return slug;
+  }
+  return `${base}-${Date.now().toString(36)}`;
+}
+
+export async function createShop(data: { name: string; ownerPhone: string; status: "pending" | "active"; currency?: string; timezone?: string }) {
+  const slug = await uniqueSlug(data.name);
+  const [row] = await db.insert(shops).values({ ...data, slug, currency: data.currency ?? "INR", timezone: data.timezone ?? "Asia/Kolkata" }).returning();
+  return row;
+}
+/** Unverified sign-ups older than a day are removed so their names can be used again. */
+export const deleteStalePendingShops = () =>
+  db.delete(shops).where(and(eq(shops.status, "pending"), lt(shops.createdAt, new Date(Date.now() - 86_400_000))));
+export const deletePendingFor = (phone: string) => db.delete(shops).where(and(eq(shops.status, "pending"), eq(shops.ownerPhone, phone)));
+export const deleteShop = (id: number) => db.delete(shops).where(eq(shops.id, id));
+
+/** All shops with their numbers, for the ShopChat team page. */
+export async function shopsOverview() {
+  const since = new Date(Date.now() - 30 * 86_400_000);
+  const rows = await db.select().from(shops).orderBy(desc(shops.createdAt));
+  const stats = await db
+    .select({
+      shopId: orders.shopId,
+      orders30: sql<number>`sum(case when ${orders.createdAt} >= ${since.getTime()} and ${orders.status} != 'cancelled' then 1 else 0 end)`,
+      sales30: sql<number>`sum(case when ${orders.createdAt} >= ${since.getTime()} and ${orders.status} != 'cancelled' then ${orders.total} else 0 end)`,
+      ordersAll: sql<number>`count(*)`,
+      lastOrderAt: sql<number>`max(${orders.createdAt})`,
+    })
+    .from(orders)
+    .groupBy(orders.shopId);
+  const byShop = new Map(stats.map((r) => [r.shopId, r]));
+  const itemCounts = await db.select({ shopId: items.shopId, n: sql<number>`count(*)` }).from(items).groupBy(items.shopId);
+  const itemsBy = new Map(itemCounts.map((r) => [r.shopId, r.n]));
+  return rows.map((s) => {
+    const st = byShop.get(s.id);
+    return {
+      id: s.id, slug: s.slug, name: s.name, ownerPhone: s.ownerPhone, status: s.status, currency: s.currency,
+      createdAt: s.createdAt, onboarded: Boolean(s.onboardedAt), items: Number(itemsBy.get(s.id) ?? 0),
+      orders30: Number(st?.orders30 ?? 0), sales30: Number(st?.sales30 ?? 0), ordersAll: Number(st?.ordersAll ?? 0),
+      lastOrderAt: st?.lastOrderAt ? new Date(Number(st.lastOrderAt)) : null,
+    };
+  });
+}
+
+/** The shop this customer ordered from most recently (to route their WhatsApp messages). */
+export async function lastShopForPhone(phone: string) {
+  const row = await db.query.orders.findFirst({ where: eq(orders.customerPhone, phone), orderBy: [desc(orders.createdAt)], columns: { shopId: true } });
+  return row ? getShopById(row.shopId) : undefined;
+}
 
 export async function updateShop(id: number, data: Partial<Omit<Shop, "id" | "createdAt">>) {
   const [row] = await db.update(shops).set(data).where(eq(shops.id, id)).returning();
@@ -74,7 +139,11 @@ export async function createItem(shopId: number, input: ItemInput) {
       description: input.description || null,
       price: basePrice(input),
       photoUrl: input.photoUrl || null,
-      isAvailable: input.isAvailable ?? true,
+      foodType: input.foodType || null,
+      tags: tagText(input.tags),
+      stockQty: input.stockQty ?? null,
+      leadHours: input.leadHours ?? 0,
+      isAvailable: (input.isAvailable ?? true) && input.stockQty !== 0,
     })
     .returning();
   if (input.variants.length) {
@@ -97,7 +166,11 @@ export async function updateItem(shopId: number, id: number, input: ItemInput) {
         description: input.description || null,
         price: basePrice(input),
         photoUrl: input.photoUrl || null,
-        isAvailable: input.isAvailable ?? true,
+        foodType: input.foodType || null,
+        tags: tagText(input.tags),
+        stockQty: input.stockQty ?? null,
+        leadHours: input.leadHours ?? 0,
+        isAvailable: (input.isAvailable ?? true) && input.stockQty !== 0,
       })
       .where(eq(items.id, id));
     if (input.variants.length) {
@@ -110,7 +183,8 @@ export async function updateItem(shopId: number, id: number, input: ItemInput) {
 export async function setItemFields(shopId: number, id: number, data: { isAvailable?: boolean; price?: number }) {
   const rows = await db
     .update(items)
-    .set(data)
+    // "back in stock" on an item whose count ran out: stop counting (unlimited) so it can really be ordered
+    .set(data.isAvailable ? { ...data, stockQty: sql`CASE WHEN ${items.stockQty} <= 0 THEN NULL ELSE ${items.stockQty} END` } : data)
     .where(and(eq(items.id, id), eq(items.shopId, shopId)))
     .returning();
   return rows[0] ?? null;
@@ -131,9 +205,23 @@ export async function codeExists(code: string) {
 
 export async function createOrder(
   data: Omit<typeof orders.$inferInsert, "id" | "createdAt" | "updatedAt">,
-  lines: { itemId: number; name: string; unitPrice: number; qty: number }[],
+  lines: { itemId: number; name: string; unitPrice: number; qty: number; note?: string | null }[],
 ): Promise<OrderWithItems> {
   return db.transaction(async (tx) => {
+    // take stock first; if someone bought the last one a moment ago, the whole order fails
+    const wanted = new Map<number, number>();
+    for (const l of lines) wanted.set(l.itemId, (wanted.get(l.itemId) ?? 0) + l.qty);
+    for (const [id, qty] of wanted) {
+      const left = await tx
+        .update(items)
+        .set({ stockQty: sql`${items.stockQty} - ${qty}`, isAvailable: sql`CASE WHEN ${items.stockQty} - ${qty} <= 0 THEN 0 ELSE ${items.isAvailable} END` })
+        .where(and(eq(items.id, id), isNotNull(items.stockQty), gte(items.stockQty, qty)))
+        .returning({ id: items.id });
+      if (!left.length) {
+        const row = await tx.query.items.findFirst({ where: eq(items.id, id) });
+        if (row?.stockQty != null) throw new StockError(`${row.name} just sold out. Please check your cart.`);
+      }
+    }
     const [order] = await tx.insert(orders).values(data).returning();
     const rows = await tx
       .insert(orderItems)
@@ -141,6 +229,19 @@ export async function createOrder(
       .returning();
     return { ...order, items: rows };
   });
+}
+
+export class StockError extends Error {}
+
+/** Put stock back when an order is cancelled (only for items that count stock). */
+export async function restoreStock(lines: { itemId: number | null; qty: number }[]) {
+  for (const l of lines) {
+    if (l.itemId == null) continue;
+    await db
+      .update(items)
+      .set({ stockQty: sql`${items.stockQty} + ${l.qty}`, isAvailable: sql`CASE WHEN ${items.stockQty} <= 0 THEN 1 ELSE ${items.isAvailable} END` })
+      .where(and(eq(items.id, l.itemId), isNotNull(items.stockQty)));
+  }
 }
 
 export const getOrderByCode = (code: string) =>
@@ -176,7 +277,7 @@ export const openOrdersSince = (shopId: number, since: Date) =>
 
 export async function updateOrder(
   id: number,
-  data: { status?: string; cancelledBy?: string | null; paymentStatus?: string; paymentRef?: string | null; paymentMethod?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
+  data: { scheduledFor?: Date | null; status?: string; cancelledBy?: string | null; paymentStatus?: string; paymentRef?: string | null; paymentMethod?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
 ) {
   await db
     .update(orders)
@@ -234,8 +335,8 @@ export async function customers(shopId: number) {
 }
 
 // ---------- sessions & login codes ----------
-export async function createSession(shopId: number, tokenHash: string, days = 30) {
-  await db.insert(sessions).values({ tokenHash, shopId, expiresAt: new Date(Date.now() + days * 86400_000) });
+export async function createSession(shopId: number, tokenHash: string, days = 30, isPlatform = false) {
+  await db.insert(sessions).values({ tokenHash, shopId, isPlatform, expiresAt: new Date(Date.now() + days * 86400_000) });
   await db.delete(sessions).where(lt(sessions.expiresAt, new Date())); // tidy up old ones
 }
 export const findSession = (tokenHash: string) => db.query.sessions.findFirst({ where: eq(sessions.tokenHash, tokenHash) });

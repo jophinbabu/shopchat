@@ -7,6 +7,7 @@ import { ZodError } from "zod";
 import { publicRouter } from "./routes/public.js";
 import { adminRouter } from "./routes/admin.js";
 import { webhookRouter } from "./routes/webhook.js";
+import { platformRouter } from "./routes/platform.js";
 import { authRouter } from "./routes/auth.js";
 import { getUpload } from "./lib/uploads.js";
 import { privacyHtml } from "./privacy.js";
@@ -17,12 +18,14 @@ export function createApp() {
   const app = express();
   app.set("trust proxy", 1); // behind Render's proxy: req.ip is the real visitor IP
   app.use(cors());
-  app.use(express.json({ limit: "2mb" }));
+  // keep the raw bytes too: the WhatsApp webhook signature is computed over them
+  app.use(express.json({ limit: "2mb", verify: (req, _res, buf) => { (req as any).rawBody = buf; } }));
 
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
   app.use("/api", publicRouter);
   app.use("/api/auth", authRouter);
   app.use("/api/admin", adminRouter);
+  app.use("/api/platform", platformRouter);
   app.use("/webhook/whatsapp", webhookRouter);
   app.get(["/privacy", "/privacy-policy"], async (_req, res) => {
     const shop = await repo.getShopBySlug(config.defaultShopSlug).catch(() => null);

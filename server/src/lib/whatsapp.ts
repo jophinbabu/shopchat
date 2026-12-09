@@ -77,6 +77,7 @@ export const wa = {
 
 /** Pulls the useful parts out of a WhatsApp webhook payload. */
 export interface IncomingMessage {
+  id?: string; // WhatsApp message id (wamid…), used to ignore repeats
   from: string;
   name?: string;
   text?: string; // typed text
@@ -92,12 +93,13 @@ export function extractMessages(body: any): IncomingMessage[] {
       const contacts = value?.contacts ?? [];
       for (const m of value?.messages ?? []) {
         const name = contacts.find((c: any) => c.wa_id === m.from)?.profile?.name;
-        if (m.type === "text") out.push({ from: m.from, name, text: m.text?.body ?? "" });
+        const id: string | undefined = m.id;
+        if (m.type === "text") out.push({ id, from: m.from, name, text: m.text?.body ?? "" });
         else if (m.type === "interactive")
-          out.push({ from: m.from, name, buttonId: m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id });
-        else if (m.type === "button") out.push({ from: m.from, name, text: m.button?.text ?? "" });
+          out.push({ id, from: m.from, name, buttonId: m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id });
+        else if (m.type === "button") out.push({ id, from: m.from, name, text: m.button?.text ?? "" });
         else if (m.type === "location" && typeof m.location?.latitude === "number")
-          out.push({ from: m.from, name, location: { lat: m.location.latitude, lng: m.location.longitude, address: m.location.address ?? m.location.name } });
+          out.push({ id, from: m.from, name, location: { lat: m.location.latitude, lng: m.location.longitude, address: m.location.address ?? m.location.name } });
       }
     }
   }

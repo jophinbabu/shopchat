@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, money, type Menu, type MenuItem, deliveryFeeFor, type PublicOrder, type ShopPublic } from "../api";
+import { api, money, type Menu, type MenuItem, deliveryFeeFor, type PublicOrder, type ShopPublic, whenText } from "../api";
 import MapPicker from "../components/MapPicker";
 import Icon from "../components/Icon";
 import { minutesRange, reverseGeocode, roadKm, travelMinutes, type Point } from "../geo";
@@ -9,7 +9,7 @@ import {
 } from "../customer";
 
 type CartKey = string; // `${itemId}:${variantId ?? ""}`
-interface CartLine { item: MenuItem; variantId: number | null; qty: number }
+interface CartLine { item: MenuItem; variantId: number | null; qty: number; note?: string }
 type Cart = Record<CartKey, CartLine>;
 
 const keyOf = (itemId: number, variantId: number | null) => `${itemId}:${variantId ?? ""}`;
@@ -30,11 +30,11 @@ function reconcile(saved: SavedLine[], menu: Menu): { cart: Cart; removed: strin
     if (item.variants.length && !item.variants.some((v) => v.id === l.variantId)) { removed.push(item.name); continue; }
     const variantId = item.variants.length ? l.variantId : null;
     const k = keyOf(item.id, variantId);
-    cart[k] = { item, variantId, qty: Math.min(99, Math.max(1, (cart[k]?.qty ?? 0) + Math.floor(l.qty))) };
+    cart[k] = { item, variantId, qty: Math.min(99, Math.max(1, (cart[k]?.qty ?? 0) + Math.floor(l.qty))), note: l.note ?? cart[k]?.note };
   }
   return { cart, removed };
 }
-const toSaved = (cart: Cart): SavedLine[] => Object.values(cart).map((l) => ({ itemId: l.item.id, variantId: l.variantId, qty: l.qty }));
+const toSaved = (cart: Cart): SavedLine[] => Object.values(cart).map((l) => ({ itemId: l.item.id, variantId: l.variantId, qty: l.qty, ...(l.note ? { note: l.note } : {}) }));
 
 const ACTIVE = ["new", "accepted", "ready", "out_for_delivery"];
 const STATUS_TEXT: Record<string, string> = {
@@ -54,7 +54,7 @@ export default function Store() {
   const [cart, setCart] = useState<Cart>({});
   const [draft, setDraft] = useState<Omit<SavedCart, "lines" | "savedAt">>(() => {
     const c = loadCart(slug);
-    return { fulfilment: c?.fulfilment, payment: c?.payment, note: c?.note };
+    return { fulfilment: c?.fulfilment, payment: c?.payment, note: c?.note, when: c?.when };
   });
   const restored = useRef(false);
   const leaving = useRef(false); // set while moving to the order page after a successful order
@@ -141,8 +141,14 @@ export default function Store() {
       const qty = (c[k]?.qty ?? 0) + delta;
       const next = { ...c };
       if (qty <= 0) delete next[k];
-      else next[k] = { item, variantId, qty: Math.min(qty, 99) };
+      else next[k] = { item, variantId, qty: Math.min(qty, 99), note: c[k]?.note };
       return next;
+    });
+  }, []);
+  const setNote = useCallback((item: MenuItem, variantId: number | null, note: string) => {
+    setCart((c) => {
+      const k = keyOf(item.id, variantId);
+      return c[k] ? { ...c, [k]: { ...c[k], note: note.slice(0, 140) } } : c;
     });
   }, []);
 
@@ -163,7 +169,7 @@ export default function Store() {
       .map((c) => ({ name: c.name, items: visible.filter((i) => i.categoryId === c.id) }))
       .filter((g) => g.items.length);
     const other = visible.filter((i) => !i.categoryId);
-    if (other.length) groups.push({ name: "Other", items: other });
+    if (other.length) groups.push({ name: groups.length ? "Other" : "Menu", items: other });
     return groups;
   }, [menu, visible]);
 
@@ -202,7 +208,10 @@ export default function Store() {
       <div className="store-facts"><ShopFacts shop={shop} /></div>
 
       <div className="page store">
-        {!shop.isOpen && <div className="banner warn"><Icon name="clock" /><div><strong>{shop.closedMessage ?? "Closed right now"}</strong><br />You can browse and fill your cart; ordering opens when the shop opens.</div></div>}
+        {!shop.isOpen && (
+          <div className="banner warn"><Icon name="clock" /><div><strong>{shop.closedMessage ?? "Closed right now"}</strong><br />
+            {shop.preorderSlots.length ? "You can still order for later – pick a date and time at checkout." : "You can browse and fill your cart; ordering opens when the shop opens."}</div></div>
+        )}
         {shop.isOpen && shop.busy && <div className="banner warn"><Icon name="zap" /><div><strong>The kitchen is busy</strong><br />Orders are taking about {shop.busy.extraMinutes} minutes longer than usual.</div></div>}
         {shop.isOpen && shop.deliveryEnabled && shop.deliveryPausedText && (
           <div className="banner info"><Icon name="pause" /><div><strong>{shop.deliveryPausedText}</strong>{shop.pickupEnabled ? <><br />Pickup orders are still welcome.</> : null}</div></div>
@@ -254,7 +263,7 @@ export default function Store() {
       {count > 0 && hash !== "cart" && (
         <button className="cartbar" onClick={() => openSheet("cart")}>
           <span className="cb-left"><small>{count} item{count > 1 ? "s" : ""} added</small><strong>{money(subtotal, currency)}</strong></span>
-          <span className="cb-right">{shop.isOpen ? "View cart" : "View cart"} <Icon name="chevronRight" /></span>
+          <span className="cb-right">View cart <Icon name="chevronRight" /></span>
         </button>
       )}
 
@@ -289,6 +298,7 @@ export default function Store() {
           draft={draft}
           onDraft={(d) => setDraft((x) => ({ ...x, ...d }))}
           onChange={change}
+          onNote={setNote}
           onClose={closeSheet}
           onMenuChanged={async () => {
             const m = await loadMenu();
@@ -311,12 +321,12 @@ export default function Store() {
   );
 }
 
-function Stepper({ qty, onMinus, onPlus, label, variant = "" }: { qty: number; onMinus: () => void; onPlus: () => void; label: string; variant?: string }) {
+function Stepper({ qty, onMinus, onPlus, label, variant = "", max = 99 }: { qty: number; onMinus: () => void; onPlus: () => void; label: string; variant?: string; max?: number }) {
   return (
     <div className={`qty ${variant}`}>
       <button onClick={onMinus} aria-label={`Remove one ${label}`}><Icon name="minus" size={16} strokeWidth={2.4} /></button>
       <span aria-live="polite">{qty}</span>
-      <button onClick={onPlus} aria-label={`Add one more ${label}`} disabled={qty >= 99}><Icon name="plus" size={16} strokeWidth={2.4} /></button>
+      <button onClick={onPlus} aria-label={`Add one more ${label}`} disabled={qty >= Math.min(99, max)}><Icon name="plus" size={16} strokeWidth={2.4} /></button>
     </div>
   );
 }
@@ -335,14 +345,17 @@ function ItemRow({ item, currency, cart, onChange, onOpen }: {
     ? <button className="add-btn" onClick={onOpen}>{inCart} ADDED</button>
     : <button className="add-btn" onClick={onOpen} aria-label={`Add ${item.name}`}>ADD<span className="plus">+</span></button>;
   else control = inCart > 0
-    ? <Stepper qty={inCart} label={item.name} onMinus={() => onChange(item, null, -1)} onPlus={() => onChange(item, null, 1)} />
+    ? <Stepper qty={inCart} max={item.stockQty ?? 99} label={item.name} onMinus={() => onChange(item, null, -1)} onPlus={() => onChange(item, null, 1)} />
     : <button className="add-btn" onClick={() => onChange(item, null, 1)} aria-label={`Add ${item.name}`}>ADD</button>;
   return (
     <div className={`menu-item ${item.isAvailable ? "" : "off"}`}>
       <div className="info">
+        {(item.foodType || item.tags?.length > 0) && <ItemMarks item={item} />}
         <button className="name link-like" onClick={onOpen}>{item.name}</button>
         <div className="price">{hasOptions ? <span className="muted" style={{ fontWeight: 500 }}>from </span> : null}{money(fromPrice, currency)}</div>
         {hasOptions && <div className="variants-hint">{item.variants.map((v) => v.name).join(" · ")}</div>}
+        {item.isAvailable && item.stockQty != null && item.stockQty <= 5 && <div className="stock-hint">Only {item.stockQty} left</div>}
+        {item.leadHours > 0 && <div className="lead-hint"><Icon name="calendar" size={13} /> Order {item.leadHours >= 24 && item.leadHours % 24 === 0 ? `${item.leadHours / 24} day${item.leadHours > 24 ? "s" : ""}` : `${item.leadHours} hours`} ahead</div>}
         {item.description && <div className="desc clamp">{item.description}</div>}
       </div>
       <div className={`media ${item.photoUrl ? "" : "no-photo"}`}>
@@ -364,6 +377,7 @@ function ItemSheet({ item, currency, cart, onChange, onClose }: {
     <div className="sheet-bg" onClick={onClose}>
       <div className="sheet item-sheet" onClick={(e) => e.stopPropagation()}>
         {item.photoUrl && <img className="hero" src={item.photoUrl} alt={item.name} />}
+        {(item.foodType || item.tags?.length > 0) && <ItemMarks item={item} />}
         <div className="sheet-head" style={{ marginBottom: 6 }}><h2>{item.name}</h2><button className="icon-btn" aria-label="Close" onClick={onClose}><Icon name="x" /></button></div>
         {item.description && <p className="muted" style={{ marginTop: 0 }}>{item.description}</p>}
         {!item.isAvailable && <div className="notice"><Icon name="info" />Sold out right now.</div>}
@@ -380,6 +394,17 @@ function ItemSheet({ item, currency, cart, onChange, onClose }: {
         })}
         <button className="btn block" style={{ marginTop: 16 }} onClick={onClose}>Done</button>
       </div>
+    </div>
+  );
+}
+
+const TAG_LABEL: Record<string, string> = { bestseller: "Bestseller", spicy: "Spicy", new: "New", chefs: "Chef's special" };
+/** Indian food-type mark (green square = veg, red = non-veg, yellow = egg) + tags like Bestseller. */
+function ItemMarks({ item }: { item: MenuItem }) {
+  return (
+    <div className="marks">
+      {item.foodType && <span className={`food-mark ${item.foodType}`} title={{ veg: "Vegetarian", nonveg: "Non-vegetarian", egg: "Contains egg" }[item.foodType]} aria-label={{ veg: "Vegetarian", nonveg: "Non-vegetarian", egg: "Contains egg" }[item.foodType]}><i /></span>}
+      {item.tags?.map((t) => <span key={t} className={`item-tag ${t}`}>{TAG_LABEL[t] ?? t}</span>)}
     </div>
   );
 }
@@ -434,7 +459,7 @@ function phoneProblem(phone: string, currency: string): string | null {
   return d.length >= 8 && d.length <= 15 ? null : "Enter the number with country code, e.g. 9715XXXXXXXX";
 }
 
-function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, onDraft, onChange, onClose, onMenuChanged, onDone }: {
+function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, onDraft, onChange, onNote, onClose, onMenuChanged, onDone }: {
   slug: string;
   currency: string;
   lines: CartLine[];
@@ -444,6 +469,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
   draft: Omit<SavedCart, "lines" | "savedAt">;
   onDraft: (d: Partial<Omit<SavedCart, "lines" | "savedAt">>) => void;
   onChange: (item: MenuItem, variantId: number | null, delta: number) => void;
+  onNote: (item: MenuItem, variantId: number | null, note: string) => void;
   onClose: () => void;
   onMenuChanged: () => Promise<string[]>;
   onDone: (order: PublicOrder, extra: { address: string | null; note: string | null; fulfilment: string }) => void;
@@ -468,6 +494,17 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
   const total = subtotal + fee;
   const shortBy = shop.minOrder > 0 ? shop.minOrder - subtotal : 0;
   const noWayToGetIt = fulfilment === "delivery" && !deliveryOn; // delivery-only shop with delivery paused
+  // ----- when: as soon as possible, or a pre-order time -----
+  const leadHours = Math.max(0, ...lines.map((l) => l.item.leadHours ?? 0));
+  const earliest = Date.now() + Math.max(shop.prepMinutes, leadHours * 60) * 60_000 - 60_000;
+  const slots = shop.preorderSlots.map((d) => ({ day: d.day, times: d.times.filter((t) => new Date(t).getTime() >= earliest) })).filter((d) => d.times.length);
+  const asapOk = shop.isOpen && leadHours === 0;
+  const canSchedule = slots.length > 0;
+  const chosen = draft.when && slots.some((d) => d.times.includes(draft.when!)) ? draft.when : null;
+  const mode: "asap" | "later" = !asapOk ? "later" : draft.when ? "later" : "asap";
+  const when = chosen ?? (mode === "later" ? slots[0]?.times[0] ?? null : null); // earliest time by default
+  const pickDay = (when ? slots.find((d) => d.times.includes(when))?.day : null) ?? slots[0]?.day;
+  const needTime = mode === "later" && !when;
   const [address, setAddress] = useState(me.address);
   const addressTouched = useRef(Boolean(me.address));
   const [busy, setBusy] = useState(false);
@@ -488,7 +525,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
     phone: phoneProblem(phone, currency),
     address: fulfilment === "delivery" && address.trim().length < 5 ? "Enter your house / flat number and street" : null,
   };
-  const hardBlock = busy || !shop.isOpen || shortBy > 0 || needPin || outside || noWayToGetIt;
+  const hardBlock = busy || (!asapOk && !canSchedule) || needTime || shortBy > 0 || needPin || outside || noWayToGetIt;
 
   async function submit() {
     setAttempted(true);
@@ -509,7 +546,8 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
         lat: fulfilment === "delivery" ? point?.lat ?? null : null,
         lng: fulfilment === "delivery" ? point?.lng ?? null : null,
         note: note.trim() || null,
-        items: lines.map((l) => ({ itemId: l.item.id, variantId: l.variantId, qty: l.qty })),
+        items: lines.map((l) => ({ itemId: l.item.id, variantId: l.variantId, qty: l.qty, note: l.note?.trim() || null })),
+        scheduledFor: mode === "later" ? when : null,
         clientKey: clientKey.current,
         website,
       });
@@ -541,11 +579,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
         <div className="co-body">
           <div className="co-section">
             {lines.map((l) => (
-              <div key={keyOf(l.item.id, l.variantId)} className="cart-line">
-                <div className="cl-name">{lineName(l)}<small>{money(unitPrice(l), currency)} each</small></div>
-                <Stepper qty={l.qty} label={l.item.name} variant="compact outline" onMinus={() => onChange(l.item, l.variantId, -1)} onPlus={() => onChange(l.item, l.variantId, 1)} />
-                <div className="cl-price">{money(unitPrice(l) * l.qty, currency)}</div>
-              </div>
+              <CartLineRow key={keyOf(l.item.id, l.variantId)} line={l} currency={currency} onChange={onChange} onNote={onNote} />
             ))}
             <button className="btn small subtle" style={{ marginTop: 6, paddingLeft: 0 }} onClick={onClose}><Icon name="plus" size={16} /> Add more items</button>
           </div>
@@ -561,6 +595,40 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
             </div>
           )}
           {shop.deliveryPausedText && shop.deliveryEnabled && <div className="banner info" style={{ margin: 0 }}><Icon name="pause" />{shop.deliveryPausedText}.</div>}
+
+          {(canSchedule || leadHours > 0) && (
+            <div className="co-section">
+              <h4><Icon name="calendar" size={14} /> When do you want it?</h4>
+              <div className="choice-grid">
+                <button className={`choice ${mode === "asap" ? "on" : ""}`} disabled={!asapOk} onClick={() => onDraft({ when: "" })}>
+                  <Icon name="clock" /><span><strong>As soon as possible</strong><small>{!shop.isOpen ? "Shop is closed now" : leadHours > 0 ? `Needs ${leadHours} h notice` : `About ${minutesRange(etaMinutes)}`}</small></span>
+                </button>
+                <button className={`choice ${mode === "later" ? "on" : ""}`} disabled={!canSchedule} onClick={() => onDraft({ when: when ?? slots[0]?.times[0] ?? "" })}>
+                  <Icon name="calendar" /><span><strong>Schedule</strong><small>{canSchedule ? "Pick a date & time" : "Not available"}</small></span>
+                </button>
+              </div>
+              {mode === "later" && canSchedule && (
+                <>
+                  <div className="day-chips" role="listbox" aria-label="Day">
+                    {slots.map((d) => (
+                      <button key={d.day} className={`day-chip ${pickDay === d.day ? "on" : ""}`} onClick={() => onDraft({ when: d.times[0] })}>
+                        <small>{dayLabel(d.day)}</small><strong>{new Date(`${d.day}T12:00:00`).getDate()}</strong>
+                      </button>
+                    ))}
+                  </div>
+                  <label htmlFor="f-time">Time</label>
+                  <select id="f-time" value={when ?? ""} onChange={(e) => onDraft({ when: e.target.value })}>
+                    {!when && <option value="">Choose a time</option>}
+                    {slots.find((d) => d.day === pickDay)?.times.map((t) => (
+                      <option key={t} value={t}>{new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</option>
+                    ))}
+                  </select>
+                </>
+              )}
+              {leadHours > 0 && <p className="hint">Some items in your cart need {leadHours} hours' notice.</p>}
+              {!asapOk && !canSchedule && <div className="notice" style={{ marginBottom: 0 }}><Icon name="info" />No times available for these items right now. Please contact the shop.</div>}
+            </div>
+          )}
 
           <div className="co-section">
             <h4><Icon name="users" size={14} /> Your details</h4>
@@ -615,14 +683,18 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
               <div className="bill-row"><span>Delivery fee{km != null ? ` · ${km} km` : ""}</span><span className="tabular">{needPin ? "Set location" : fee ? money(fee, currency) : "Free"}</span></div>
             )}
             <div className="bill-row total"><span>To pay</span><span className="tabular">{money(total, currency)}</span></div>
-            {!outside && !needPin && !noWayToGetIt && (
+            {!outside && !needPin && !noWayToGetIt && mode === "later" && when && (
+              <p className="eta-line"><Icon name="calendar" size={16} />{fulfilment === "delivery" ? "Delivery" : "Pickup"} on {whenText(when)}</p>
+            )}
+            {!outside && !needPin && !noWayToGetIt && mode === "asap" && (
               <p className="eta-line"><Icon name="clock" size={16} />{fulfilment === "delivery" ? `Arrives in ${minutesRange(etaMinutes)}` : `Ready for pickup in ${minutesRange(etaMinutes)}`}{shop.busy ? " (busy right now)" : ""}</p>
             )}
           </div>
 
           <label className="switch"><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember my details on this phone</label>
           {shortBy > 0 && <div className="notice" style={{ margin: 0 }}><Icon name="info" />Minimum order is {money(shop.minOrder, currency)}. Add {money(shortBy, currency)} more.</div>}
-          {!shop.isOpen && <div className="notice" style={{ margin: 0 }}><Icon name="clock" />{shop.closedMessage ?? "The shop is closed right now"}. Your cart is saved – come back when they open.</div>}
+          {!shop.isOpen && !canSchedule && <div className="notice" style={{ margin: 0 }}><Icon name="clock" />{shop.closedMessage ?? "The shop is closed right now"}. Your cart is saved – come back when they open.</div>}
+          {needTime && <div className="notice" style={{ margin: 0 }}><Icon name="calendar" />Choose a time for your order.</div>}
           {noWayToGetIt && <div className="notice" style={{ margin: 0 }}><Icon name="pause" />{shop.deliveryPausedText}. Your cart is saved – please try again a little later.</div>}
           {needPin && <div className="notice" style={{ margin: 0 }}><Icon name="pin" />Set your delivery location on the map to see the fee and place the order.</div>}
           {error && <div className="error" role="alert" style={{ margin: 0 }}><Icon name="alert" />{error}</div>}
@@ -637,4 +709,41 @@ function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, on
       </div>
     </div>
   );
+}
+
+/** One line in the checkout: name, qty stepper, price and an optional request ("Happy Birthday Anu", "less spicy"). */
+function CartLineRow({ line: l, currency, onChange, onNote }: {
+  line: CartLine; currency: string;
+  onChange: (item: MenuItem, variantId: number | null, delta: number) => void;
+  onNote: (item: MenuItem, variantId: number | null, note: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  return (
+    <div className="cart-line-wrap">
+      <div className="cart-line">
+        <div className="cl-name">
+          {l.item.foodType && <span className={`food-mark ${l.item.foodType}`} style={{ marginRight: 6, verticalAlign: -1 }}><i /></span>}
+          {lineName(l)}<small>{money(unitPrice(l), currency)} each</small>
+        </div>
+        <Stepper qty={l.qty} max={l.item.stockQty ?? 99} label={l.item.name} variant="compact outline" onMinus={() => onChange(l.item, l.variantId, -1)} onPlus={() => onChange(l.item, l.variantId, 1)} />
+        <div className="cl-price">{money(unitPrice(l) * l.qty, currency)}</div>
+      </div>
+      {editing ? (
+        <input className="line-note" autoFocus value={l.note ?? ""} maxLength={140} placeholder="e.g. Write “Happy Birthday Anu”, less sugar…"
+          onChange={(e) => onNote(l.item, l.variantId, e.target.value)} onBlur={() => setEditing(false)} onKeyDown={(e) => e.key === "Enter" && setEditing(false)} aria-label={`Request for ${l.item.name}`} />
+      ) : l.note ? (
+        <button className="line-note-show link-like" onClick={() => setEditing(true)}><Icon name="note" size={13} /> {l.note} <span className="muted">· Edit</span></button>
+      ) : (
+        <button className="line-note-add link-like" onClick={() => setEditing(true)}><Icon name="edit" size={13} /> Add request</button>
+      )}
+    </div>
+  );
+}
+
+/** "Today", "Tomorrow", "Sat" for a local "YYYY-MM-DD". */
+function dayLabel(day: string) {
+  const d = new Date(`${day}T12:00:00`);
+  const today = new Date(); today.setHours(12, 0, 0, 0);
+  const diff = Math.round((d.getTime() - today.getTime()) / 86_400_000);
+  return diff === 0 ? "Today" : diff === 1 ? "Tomorrow" : d.toLocaleDateString("en-IN", { weekday: "short" });
 }

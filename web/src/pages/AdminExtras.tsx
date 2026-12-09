@@ -7,9 +7,10 @@ import { VEHICLE_LABEL, directionsUrl, type Point } from "../geo";
 type Client = ReturnType<typeof admin>;
 
 // ---------------- Login ----------------
-/** Log in with a 6-digit code sent to the owner's WhatsApp, or with the ADMIN_TOKEN password. */
+/** Owners log in with a 6-digit code sent to their WhatsApp. The ShopChat team uses the password. */
 export function Login({ error: outerError, onLogin }: { error: string; onLogin: (token: string) => void }) {
   const [mode, setMode] = useState<"code" | "password">("code");
+  const [phone, setPhone] = useState(() => { try { return localStorage.getItem("shopchat_owner_phone") ?? ""; } catch { return ""; } });
   const [sentTo, setSentTo] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
@@ -27,52 +28,55 @@ export function Login({ error: outerError, onLogin }: { error: string; onLogin: 
       setBusy(false);
     }
   }
+  const send = () => run(async () => {
+    setSentTo((await auth.requestCode(phone)).sentTo);
+    try { localStorage.setItem("shopchat_owner_phone", phone); } catch { /* private mode */ }
+  });
+  const verify = () => run(async () => onLogin((await auth.verifyCode(phone, code)).token));
 
   return (
     <div className="login-wrap">
-      <div className="card login-card" style={{ padding: 28 }}>
-        <div className="brand-mark"><Icon name="bag" size={24} /></div>
-        <h2 style={{ margin: "0 0 4px", fontSize: "1.35rem" }}>Sign in to your shop</h2>
-        <p className="muted" style={{ marginTop: 0, marginBottom: 18 }}>ShopChat dashboard</p>
-        <div className="seg pills" style={{ marginBottom: 16, display: "flex" }}>
-          <button className={mode === "code" ? "on" : ""} onClick={() => setMode("code")}>WhatsApp code</button>
-          <button className={mode === "password" ? "on" : ""} onClick={() => setMode("password")}>Password</button>
-        </div>
-
+      <div className="login-card">
+        <a href="/" className="wordmark" aria-label="ShopChat home"><span className="wm-mark"><Icon name="bag" size={18} /></span>ShopChat</a>
+        <h1 className="login-title">{mode === "password" ? "Team login" : sentTo ? "Enter your code" : "Log in to your shop"}</h1>
         {mode === "code" ? (
           !sentTo ? (
             <>
-              <p className="muted" style={{ marginTop: 0 }}>We'll send a 6-digit code to the shop owner's WhatsApp.</p>
-              <button className="btn block" disabled={busy} onClick={() => run(async () => setSentTo((await auth.requestCode()).sentTo))}>
-                {busy ? "Sending…" : "Send me a code"}
-              </button>
+              <p className="muted" style={{ marginTop: 0 }}>We'll send a 6-digit code to your WhatsApp.</p>
+              <label htmlFor="l-phone">Your WhatsApp number</label>
+              <input id="l-phone" inputMode="tel" autoComplete="tel" placeholder="98765 43210" value={phone} onChange={(e) => setPhone(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && phone.replace(/\D/g, "").length >= 10 && send()} />
+              <div className="spacer" />
+              <button className="btn block" disabled={busy || phone.replace(/\D/g, "").length < 10} onClick={send}>{busy ? "Sending…" : "Send code"}</button>
             </>
           ) : (
             <>
-              <p className="muted" style={{ marginTop: 0 }}>Code sent to WhatsApp number ending {sentTo}.</p>
-              <label>6-digit code</label>
-              <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code}
-                onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
-                onKeyDown={(e) => e.key === "Enter" && code.length === 6 && run(async () => onLogin((await auth.verifyCode(code)).token))} />
+              <p className="muted" style={{ marginTop: 0 }}>Sent to the WhatsApp number ending {sentTo.replace("…", "")}. It works for 10 minutes.</p>
+              <input className="code-input" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} autoFocus aria-label="6-digit code"
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} onKeyDown={(e) => e.key === "Enter" && code.length === 6 && verify()} />
               <div className="spacer" />
-              <button className="btn block" disabled={busy || code.length !== 6} onClick={() => run(async () => onLogin((await auth.verifyCode(code)).token))}>
-                Log in
-              </button>
-              <button className="btn small light" style={{ marginTop: 8 }} disabled={busy} onClick={() => run(async () => { setCode(""); setSentTo((await auth.requestCode()).sentTo); })}>
-                Send a new code
-              </button>
+              <button className="btn block" disabled={busy || code.length !== 6} onClick={verify}>{busy ? "Checking…" : "Log in"}</button>
+              <div className="login-links">
+                <button className="link-like" disabled={busy} onClick={() => { setCode(""); send(); }}>Send a new code</button>
+                <button className="link-like" onClick={() => { setSentTo(""); setCode(""); }}>Change number</button>
+              </div>
             </>
           )
         ) : (
           <>
-            <label>Password (ADMIN_TOKEN)</label>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+            <label htmlFor="l-pw">Password</label>
+            <input id="l-pw" type="password" value={password} onChange={(e) => setPassword(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && run(async () => onLogin((await auth.password(password)).token))} />
             <div className="spacer" />
             <button className="btn block" disabled={busy || !password} onClick={() => run(async () => onLogin((await auth.password(password)).token))}>Log in</button>
           </>
         )}
         {(error || outerError) && <div className="error"><Icon name="alert" />{error || outerError}</div>}
+        <div className="login-foot">
+          {mode === "code"
+            ? <>New here? <a href="/start">Create your shop</a><button className="link-like muted" onClick={() => setMode("password")}>Team login</button></>
+            : <button className="link-like" onClick={() => setMode("code")}>Shop owner? Log in with WhatsApp</button>}
+        </div>
       </div>
     </div>
   );
@@ -406,13 +410,14 @@ export function printSlip(order: AdminOrder, shop: Pick<Shop, "name" | "currency
   </style></head><body>
     <h1>${esc(shop.name)}</h1><div class="c">${esc(time)}</div>
     <div class="big">#${esc(order.code)}</div>
-    <div class="c"><b>${order.fulfilment === "delivery" ? "DELIVERY" : "PICKUP"}</b></div><hr>
+    <div class="c"><b>${order.fulfilment === "delivery" ? "DELIVERY" : "PICKUP"}</b></div>
+    ${order.scheduledFor ? `<div class="note" style="text-align:center">FOR: ${esc(new Date(order.scheduledFor).toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }))}</div>` : ""}<hr>
     <div>${esc(order.customerName)} · +${esc(order.customerPhone)}</div>
     ${order.fulfilment === "delivery" && order.address ? `<div>${esc(order.address)}</div>` : ""}
     ${order.fulfilment === "delivery" && order.distanceKm != null ? `<div>Distance: ${order.distanceKm} km</div>` : ""}
     ${order.rider ? `<div>Rider: ${esc(order.rider.name)} ${esc(order.rider.vehicleNumber ?? "")}</div>` : ""}
     ${order.fulfilment === "delivery" && order.lat != null && order.lng != null ? `<div style="word-break:break-all;font-size:10px">${esc(directionsUrl({ lat: order.lat, lng: order.lng }, shopPoint))}</div>` : ""}<hr>
-    <table>${order.items.map((i) => `<tr><td>${i.qty} × ${esc(i.name)}</td><td class="r">${m(i.qty * i.unitPrice)}</td></tr>`).join("")}</table><hr>
+    <table>${order.items.map((i) => `<tr><td>${i.qty} × ${esc(i.name)}${i.note ? `<br><b>&gt; ${esc(i.note)}</b>` : ""}</td><td class="r">${m(i.qty * i.unitPrice)}</td></tr>`).join("")}</table><hr>
     <table>
       ${order.deliveryFee ? `<tr><td>Items</td><td class="r">${m(order.subtotal)}</td></tr><tr><td>Delivery</td><td class="r">${m(order.deliveryFee)}</td></tr>` : ""}
       <tr><td><b>TOTAL</b></td><td class="r"><b>${m(order.total)}</b></td></tr>

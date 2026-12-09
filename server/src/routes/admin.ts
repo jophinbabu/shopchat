@@ -10,6 +10,7 @@ import { events } from "../lib/events.js";
 import { HHMM } from "../lib/shopRules.js";
 import { saveUpload, UploadError } from "../lib/uploads.js";
 import { requireAdmin } from "./auth.js";
+import { currentTenant } from "../lib/tenant.js";
 import { UPI_ID } from "../lib/upi.js";
 import { notifyPayment } from "../lib/notify.js";
 import { VEHICLES } from "../lib/geo.js";
@@ -26,13 +27,21 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 *
 adminRouter.use(requireAdmin);
 
 async function currentShop() {
-  const shop = await repo.getShopBySlug(config.defaultShopSlug);
-  if (!shop) throw new Error(`Shop "${config.defaultShopSlug}" not found – run npm run setup`);
+  const shop = await repo.getShopById(currentTenant().shopId);
+  if (!shop) throw new Error("Shop not found");
   return shop;
 }
 
 // ---------- shop settings ----------
-adminRouter.get("/shop", async (_req, res) => res.json(await currentShop()));
+adminRouter.get("/shop", async (_req, res) => res.json({ ...(await currentShop()), isPlatform: currentTenant().isPlatform }));
+
+/** Shops this login can switch between (same owner number; the ShopChat team sees all). */
+adminRouter.get("/my-shops", async (_req, res) => {
+  const { isPlatform } = currentTenant();
+  const shop = await currentShop();
+  const list = isPlatform ? await repo.allActiveShops() : await repo.shopsByOwner(shop.ownerPhone);
+  res.json(list.map((s) => ({ id: s.id, name: s.name, slug: s.slug, status: s.status })));
+});
 
 const ShopPatch = z.object({
   name: z.string().trim().min(1).max(80).optional(),
@@ -76,6 +85,11 @@ const ShopPatch = z.object({
   deliveryRadiusKm: z.number().min(0.5).max(100).nullable().optional(),
   feePerKm: z.number().min(0).max(1000).optional(),
   prepMinutes: z.number().int().min(1).max(240).optional(),
+  preorderDays: z.number().int().min(0).max(30).optional(),
+  closedDates: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).max(60).optional()
+    .transform((v) => (v === undefined ? undefined : [...new Set(v)].sort().join(",") || null)),
+  holidayNote: z.string().trim().max(120).nullable().optional(),
+  onboarded: z.boolean().optional(), // finishing the setup steps
 });
 adminRouter.patch("/shop", async (req, res) => {
   const shop = await currentShop();
@@ -92,7 +106,13 @@ adminRouter.patch("/shop", async (req, res) => {
   if (Boolean(next.openTime) !== Boolean(next.closeTime)) {
     return res.status(400).json({ error: "Set both opening and closing time, or leave both empty" });
   }
-  res.json(await repo.updateShop(shop.id, patch));
+  const { onboarded, ...rest } = patch;
+  // The owner number is the login. Changing it could hand this shop (or switch rights) to someone else,
+  // so only the ShopChat team can change it.
+  if (rest.ownerPhone !== undefined && rest.ownerPhone !== shop.ownerPhone && !currentTenant().isPlatform) {
+    return res.status(403).json({ error: "To change the owner WhatsApp number, contact ShopChat support." });
+  }
+  res.json(await repo.updateShop(shop.id, { ...rest, ...(onboarded ? { onboardedAt: shop.onboardedAt ?? new Date() } : {}) }));
 });
 
 // ---------- photo upload ----------
@@ -111,7 +131,7 @@ adminRouter.post("/uploads", upload.single("photo"), async (req, res) => {
 adminRouter.get("/items", async (_req, res) => {
   const shop = await currentShop();
   const menu = await repo.getMenu(shop.id);
-  res.json(menu.items.map((i) => ({ ...i, category: i.category?.name ?? null })));
+  res.json(menu.items.map((i) => ({ ...i, tags: i.tags ? i.tags.split(",") : [], category: i.category?.name ?? null })));
 });
 
 const ItemBody = z.object({
@@ -125,6 +145,10 @@ const ItemBody = z.object({
     .nullable()
     .optional(),
   isAvailable: z.boolean().default(true),
+  foodType: z.enum(["veg", "nonveg", "egg"]).nullable().optional(),
+  stockQty: z.number().int().min(0).max(100000).nullable().optional(),
+  leadHours: z.number().int().min(0).max(24 * 14).default(0),
+  tags: z.array(z.enum(["bestseller", "spicy", "new", "chefs"])).max(4).default([]),
   variants: z.array(z.object({ name: z.string().trim().min(1).max(40), price: z.number().nonnegative() })).default([]),
 });
 
@@ -200,7 +224,9 @@ adminRouter.patch("/orders/:id", async (req, res) => {
     extra.riderId = riderId ?? null;
     extra.outForDeliveryAt = new Date();
   }
-  const order = await repo.updateOrder(existing.id, { ...body, ...extra, ...(body.status === "cancelled" && existing.status !== "cancelled" ? { cancelledBy: "shop" } : {}) });
+  const cancelling = body.status === "cancelled" && existing.status !== "cancelled";
+  const order = await repo.updateOrder(existing.id, { ...body, ...extra, ...(cancelling ? { cancelledBy: "shop" } : {}) });
+  if (cancelling) await repo.restoreStock(existing.items);
   // UPI check: owner confirms (or rejects) the payment the customer claimed
   if (body.paymentStatus && existing.paymentMethod === "upi" && body.paymentStatus !== existing.paymentStatus) {
     if (body.paymentStatus === "paid") notifyPayment(shop, order, true).catch((e) => console.error(e));

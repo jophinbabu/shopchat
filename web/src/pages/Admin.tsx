@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { admin, auth, money, type AdminItem, type AdminOrder, type DraftItem, type Shop } from "../api";
+import { activeShopId, admin, auth, money, SHOP_KEY, type MyShop, type AdminItem, type AdminOrder, type DraftItem, type Shop, whenText } from "../api";
 import { Categories, Customers, Delivery, Login, Poster, Reports, RiderPicker, WhatsAppTemplates, printSlip } from "./AdminExtras";
 import MapPicker from "../components/MapPicker";
+import Onboarding from "../components/Onboarding";
 import Icon, { type IconName } from "../components/Icon";
 import { directionsUrl } from "../geo";
 import type { Rider } from "../api";
@@ -24,6 +25,7 @@ export default function Admin() {
   const [unseen, setUnseen] = useState(0);
   const [toast, setToast] = useState("");
   const [busyOpen, setBusyOpen] = useState(false);
+  const [myShops, setMyShops] = useState<MyShop[]>([]);
   const client = useMemo(() => admin(token), [token]);
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -36,10 +38,16 @@ export default function Admin() {
 
   useEffect(() => {
     if (!token) return;
-    client
+    const load = (retry: boolean): Promise<void> => client
       .shop()
-      .then((s) => { setShop(s); setError(""); localStorage.setItem(TOKEN_KEY, token); })
-      .catch((e) => { setShop(null); setError(e.message); });
+      .then((s) => { setShop(s); setError(""); localStorage.setItem(TOKEN_KEY, token); client.myShops().then(setMyShops).catch(() => {}); })
+      .catch((e) => {
+        setShop(null);
+        // a remembered shop this login can't open any more: go back to the login's own shop
+        if (retry && activeShopId()) { localStorage.removeItem(SHOP_KEY); return load(false); }
+        setError(/log in/i.test(e.message) ? "" : e.message);
+      });
+    load(true);
   }, [client, token]);
 
   // busy / paused modes end on their own: refresh the header when they expire
@@ -48,7 +56,11 @@ export default function Admin() {
   const busyLeft = shop.busyExtraMinutes > 0 && shop.busyUntil && new Date(shop.busyUntil).getTime() > now ? new Date(shop.busyUntil) : null;
   const pausedUntil = shop.deliveryPausedUntil && new Date(shop.deliveryPausedUntil).getTime() > now ? new Date(shop.deliveryPausedUntil) : null;
   const theme = { ["--brand" as string]: shop.themeColor || undefined } as React.CSSProperties;
-  const logout = () => { auth.logout(token); localStorage.removeItem(TOKEN_KEY); setToken(""); setShop(null); };
+  const logout = () => { auth.logout(token); localStorage.removeItem(TOKEN_KEY); localStorage.removeItem(SHOP_KEY); setToken(""); setShop(null); };
+  const switchShop = (id: number) => { localStorage.setItem(SHOP_KEY, String(id)); location.reload(); };
+  if (!shop.onboardedAt && !shop.isPlatform) {
+    return <Onboarding client={client} shop={shop} onShop={setShop} onDone={(t) => { if (t) setTab(t as Tab); }} />;
+  }
   const navButton = (t: { id: Tab; label: string; icon: IconName }) => (
     <button key={t.id} className={`nav-item ${tab === t.id ? "active" : ""}`} onClick={() => setTab(t.id)}>
       <Icon name={t.icon} />{t.label}{t.id === "orders" && unseen > 0 && <span className="nav-badge">{unseen}</span>}
@@ -62,6 +74,13 @@ export default function Admin() {
           {shop.logoUrl ? <img src={shop.logoUrl} alt="" style={{ width: 32, height: 32, borderRadius: 9, objectFit: "cover" }} /> : <span className="brand-mark">{shop.name.slice(0, 1)}</span>}
           <div style={{ minWidth: 0 }}><strong>{shop.name}</strong><small>ShopChat</small></div>
         </div>
+        {myShops.length > 1 && (
+          <div className="shop-switch">
+            <select aria-label="Switch shop" value={shop.id} onChange={(e) => switchShop(Number(e.target.value))}>
+              {myShops.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </div>
+        )}
         {NAV.map((g) => (
           <div key={g.group}>
             <div className="nav-group">{g.group}</div>
@@ -69,6 +88,7 @@ export default function Admin() {
           </div>
         ))}
         <div className="nav-foot">
+          {shop.isPlatform && <a className="nav-item" href="/platform" style={{ textDecoration: "none" }}><Icon name="users" />All shops (team)</a>}
           <a className="nav-item" href={`/s/${shop.slug}`} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}><Icon name="external" />View store</a>
           <button className="nav-item" onClick={logout}><Icon name="logout" />Log out</button>
         </div>
@@ -209,7 +229,7 @@ function flashTitle(text: string) {
 function Orders({ client, token, shop, onNewOrder }: { client: Client; token: string; shop: Shop; onNewOrder: (code: string, text?: string) => void }) {
   const currency = shop.currency;
   const [orders, setOrders] = useState<AdminOrder[]>([]);
-  const [filter, setFilter] = useState<"open" | "all">("open");
+  const [filter, setFilter] = useState<"open" | "later" | "all">("open");
   const [error, setError] = useState("");
   const [live, setLive] = useState(false);
   const [alertsOn, setAlertsOn] = useState(false);
@@ -223,7 +243,7 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
   // Live updates: the server pushes an event the moment an order is placed or changed.
   useEffect(() => {
     load();
-    const es = new EventSource(`/api/admin/events?token=${encodeURIComponent(token)}`);
+    const es = new EventSource(`/api/admin/events?token=${encodeURIComponent(token)}&shop=${encodeURIComponent(activeShopId())}`);
     es.onopen = () => setLive(true);
     es.onerror = () => setLive(false); // the browser reconnects on its own
     es.addEventListener("order", (msg) => {
@@ -277,10 +297,14 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
     }
   }
 
-  const shown = orders.filter((o) => filter === "all" || OPEN.includes(o.status));
+  const isLater = (o: AdminOrder) => OPEN.includes(o.status) && !!o.scheduledFor && new Date(o.scheduledFor).getTime() > Date.now() + 2 * 3600_000;
+  const laterCount = orders.filter(isLater).length;
+  const openCount = orders.filter((o) => OPEN.includes(o.status) && !isLater(o)).length;
+  const shown = (filter === "later" ? orders.filter(isLater).sort((a, b) => +new Date(a.scheduledFor!) - +new Date(b.scheduledFor!))
+    : orders.filter((o) => filter === "all" || (OPEN.includes(o.status) && !isLater(o))));
   const today = orders.filter((o) => new Date(o.createdAt).toDateString() === new Date().toDateString() && o.status !== "cancelled");
   const claimed = orders.filter((o) => o.paymentStatus === "claimed").length;
-  const openCount = orders.filter((o) => OPEN.includes(o.status)).length;
+
 
   return (
     <>
@@ -293,6 +317,7 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
       <div className="toolbar">
         <div className="seg pills">
           <button className={filter === "open" ? "on" : ""} onClick={() => setFilter("open")}>Open · {openCount}</button>
+          <button className={filter === "later" ? "on" : ""} onClick={() => setFilter("later")}>Pre-orders{laterCount ? ` · ${laterCount}` : ""}</button>
           <button className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")}>All orders</button>
         </div>
         <span className="grow" />
@@ -320,12 +345,15 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
                 <span className="time">{new Date(o.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}{new Date(o.createdAt).toDateString() !== new Date().toDateString() ? ` · ${new Date(o.createdAt).toLocaleDateString([], { day: "numeric", month: "short" })}` : ""}</span>
                 <span className={`badge dot ${STATUS_BADGE[o.status]}`}>{badge}</span>
               </div>
+              {o.scheduledFor && o.status !== "cancelled" && (
+                <div className="oc-when"><Icon name="calendar" size={15} />For <strong>{whenText(o.scheduledFor)}</strong></div>
+              )}
               <div className="oc-cust">
                 <strong>{o.customerName}</strong>
                 <a href={`https://wa.me/${o.customerPhone}`} target="_blank" rel="noreferrer"><Icon name="message" size={14} />+{o.customerPhone}</a>
               </div>
               <ul className="oc-items">
-                {o.items.map((i) => <li key={i.id}><span><b>{i.qty}×</b>{i.name}</span><span className="muted tabular">{money(i.qty * i.unitPrice, currency)}</span></li>)}
+                {o.items.map((i) => <li key={i.id}><span><b>{i.qty}×</b>{i.name}{i.note && <em className="item-note">“{i.note}”</em>}</span><span className="muted tabular">{money(i.qty * i.unitPrice, currency)}</span></li>)}
               </ul>
               <div className="oc-meta">
                 <div>
@@ -395,8 +423,9 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
 }
 
 // ---------------- Items ----------------
-interface ItemForm { id?: number; name: string; category: string; description: string; price: string; photoUrl: string; isAvailable: boolean; variants: { name: string; price: string }[] }
-const emptyForm: ItemForm = { name: "", category: "", description: "", price: "", photoUrl: "", isAvailable: true, variants: [] };
+interface ItemForm { id?: number; name: string; category: string; description: string; price: string; photoUrl: string; isAvailable: boolean; foodType: "" | "veg" | "nonveg" | "egg"; tags: string[]; stockQty: string; leadHours: string; variants: { name: string; price: string }[] }
+const emptyForm: ItemForm = { name: "", category: "", description: "", price: "", photoUrl: "", isAvailable: true, foodType: "", tags: [], stockQty: "", leadHours: "0", variants: [] };
+const TAGS: [string, string][] = [["bestseller", "Bestseller"], ["spicy", "Spicy"], ["new", "New"], ["chefs", "Chef's special"]];
 
 function Items({ client, currency }: { client: Client; currency: string }) {
   const [items, setItems] = useState<AdminItem[]>([]);
@@ -445,10 +474,10 @@ function Items({ client, currency }: { client: Client; currency: string }) {
             {shown.map((i) => (
               <tr key={i.id}>
                 <td style={{ width: 56 }}>{i.photoUrl ? <img className="thumb-sm" src={i.photoUrl} alt="" /> : <span className="thumb-sm"><Icon name="box" size={16} /></span>}</td>
-                <td><strong>{i.name}</strong>{i.description && <div className="muted clamp" style={{ fontSize: ".8rem", maxWidth: 360 }}>{i.description}</div>}</td>
+                <td>{i.foodType && <span className={`food-mark ${i.foodType}`} style={{ marginRight: 6, verticalAlign: -1 }}><i /></span>}<strong>{i.name}</strong>{i.tags?.length > 0 && <span className="muted" style={{ fontSize: ".78rem" }}> · {i.tags.join(", ")}</span>}{i.description && <div className="muted clamp" style={{ fontSize: ".8rem", maxWidth: 360 }}>{i.description}</div>}</td>
                 <td>{i.category ?? <span className="muted">–</span>}</td>
                 <td>{i.variants.length ? i.variants.map((v) => `${v.name} ${money(v.price, currency)}`).join(" · ") : money(i.price, currency)}</td>
-                <td><label className="switch"><input type="checkbox" checked={i.isAvailable} onChange={() => toggle(i)} /><span className={`badge ${i.isAvailable ? "green" : "red"}`}>{i.isAvailable ? "In stock" : "Sold out"}</span></label></td>
+                <td><label className="switch"><input type="checkbox" checked={i.isAvailable} onChange={() => toggle(i)} /><span className={`badge ${i.isAvailable ? "green" : "red"}`}>{i.isAvailable ? (i.stockQty != null ? `${i.stockQty} left` : "In stock") : "Sold out"}</span></label></td>
                 <td style={{ whiteSpace: "nowrap" }}>
                   <button className="icon-btn" disabled={!!q} onClick={() => move(i, -1)} aria-label="Move up"><Icon name="up" size={16} /></button>{" "}
                   <button className="icon-btn" disabled={!!q} onClick={() => move(i, 1)} aria-label="Move down"><Icon name="down" size={16} /></button>
@@ -456,7 +485,7 @@ function Items({ client, currency }: { client: Client; currency: string }) {
                 <td style={{ whiteSpace: "nowrap" }}>
                   <button className="btn small light" onClick={() => setEditing({
                     id: i.id, name: i.name, category: i.category ?? "", description: i.description ?? "", price: String(i.price),
-                    photoUrl: i.photoUrl ?? "", isAvailable: i.isAvailable, variants: i.variants.map((v) => ({ name: v.name, price: String(v.price) })),
+                    photoUrl: i.photoUrl ?? "", isAvailable: i.isAvailable, foodType: i.foodType ?? "", tags: i.tags ?? [], stockQty: i.stockQty == null ? "" : String(i.stockQty), leadHours: String(i.leadHours ?? 0), variants: i.variants.map((v) => ({ name: v.name, price: String(v.price) })),
                   })}><Icon name="edit" size={15} />Edit</button>{" "}
                   <button className="icon-btn" style={{ color: "var(--danger)" }} onClick={() => remove(i)} aria-label={`Delete ${i.name}`}><Icon name="trash" size={16} /></button>
                 </td>
@@ -501,6 +530,10 @@ function ItemEditor({ client, form: initial, onClose, onSaved }: { client: Clien
       price: Number(f.price || 0),
       photoUrl: f.photoUrl || null,
       isAvailable: f.isAvailable,
+      foodType: f.foodType || null,
+      tags: f.tags,
+      stockQty: f.stockQty === "" ? null : Math.max(0, Math.round(Number(f.stockQty))),
+      leadHours: Math.max(0, Math.round(Number(f.leadHours || 0))),
       variants: f.variants.filter((v) => v.name && v.price !== "").map((v) => ({ name: v.name, price: Number(v.price) })),
     };
     try {
@@ -522,6 +555,31 @@ function ItemEditor({ client, form: initial, onClose, onSaved }: { client: Clien
           <div><label>Category</label><input value={f.category} onChange={(e) => set("category", e.target.value)} placeholder="e.g. Snacks" /></div>
           <div><label>Price {f.variants.length ? "(uses options)" : ""}</label><input type="number" min="0" value={f.price} disabled={f.variants.length > 0} onChange={(e) => set("price", e.target.value)} /></div>
         </div>
+        <label>Type</label>
+        <div className="seg">
+          {([["", "Not shown"], ["veg", "Veg"], ["nonveg", "Non-veg"], ["egg", "Egg"]] as const).map(([v, label]) => (
+            <button key={v} className={f.foodType === v ? "on" : ""} onClick={() => set("foodType", v)}>
+              {v && <span className={`food-mark ${v}`}><i /></span>}{label}
+            </button>
+          ))}
+        </div>
+        <label>Labels</label>
+        <div className="tag-pick">
+          {TAGS.map(([v, label]) => (
+            <label key={v} className={`chip ${f.tags.includes(v) ? "on" : ""}`}>
+              <input type="checkbox" checked={f.tags.includes(v)} onChange={(e) => set("tags", e.target.checked ? [...f.tags, v] : f.tags.filter((t) => t !== v))} />{label}
+            </label>
+          ))}
+        </div>
+        <div className="row">
+          <div><label>Stock count (optional)</label><input type="number" min="0" inputMode="numeric" value={f.stockQty} placeholder="Unlimited" onChange={(e) => set("stockQty", e.target.value)} /></div>
+          <div><label>Advance notice</label>
+            <select value={f.leadHours} onChange={(e) => set("leadHours", e.target.value)}>
+              {[["0", "None"], ["2", "2 hours"], ["4", "4 hours"], ["12", "12 hours"], ["24", "1 day"], ["48", "2 days"], ["72", "3 days"]].concat(["0", "2", "4", "12", "24", "48", "72"].includes(f.leadHours) ? [] : [[f.leadHours, `${f.leadHours} hours`]]).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+          </div>
+        </div>
+        <p className="hint">Stock: the item turns "Sold out" by itself at 0. Advance notice: for cakes and bulk orders customers must order this far ahead.</p>
         <label>Description (optional)</label>
         <input value={f.description} onChange={(e) => set("description", e.target.value)} />
         <label>Photo (optional)</label>
@@ -658,6 +716,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
     cashEnabled: shop.cashEnabled,
     lat: shop.lat, lng: shop.lng, deliveryRadiusKm: shop.deliveryRadiusKm == null ? "" : String(shop.deliveryRadiusKm),
     feePerKm: String(shop.feePerKm ?? 0), prepMinutes: String(shop.prepMinutes ?? 15),
+    preorderDays: String(shop.preorderDays ?? 0), closedDates: (shop.closedDates ?? "").split(",").filter(Boolean), holidayNote: shop.holidayNote ?? "",
   });
   const [uploading, setUploading] = useState(false);
   const [msg, setMsg] = useState("");
@@ -678,6 +737,9 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         prepMinutes: Math.max(1, Math.round(Number(f.prepMinutes || 15))),
         logoUrl: f.logoUrl || null,
         tagline: f.tagline || null,
+        preorderDays: Number(f.preorderDays),
+        closedDates: f.closedDates as unknown as string,
+        holidayNote: f.holidayNote || null,
       }));
       setMsg("Saved");
     } catch (e: any) {
@@ -719,6 +781,17 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         </div>
       </div>
       <p className="muted" style={{ fontSize: ".8rem", margin: "4px 0 0" }}>Leave both times empty to stay open all day. A closing time earlier than opening (e.g. 18:00–02:00) means past midnight.</p>
+
+      <h3>Orders for later & holidays</h3>
+      <label>Customers can order ahead (pre-orders)</label>
+      <select value={f.preorderDays} onChange={(e) => set({ preorderDays: e.target.value })} style={{ maxWidth: 280 }}>
+        {[["0", "Off – only “as soon as possible”"], ["1", "Up to tomorrow"], ["2", "Up to 2 days ahead"], ["3", "Up to 3 days ahead"], ["7", "Up to 1 week ahead"], ["14", "Up to 2 weeks ahead"], ["30", "Up to 1 month ahead"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+      </select>
+      <p className="hint">Good for cakes, catering and lunch boxes. Customers can also pre-order while you're closed.</p>
+      <label>Holidays (closed all day)</label>
+      <HolidayPicker dates={f.closedDates} onChange={(closedDates) => set({ closedDates })} />
+      <label>Message on holidays</label>
+      <input value={f.holidayNote} maxLength={120} onChange={(e) => set({ holidayNote: e.target.value })} placeholder="e.g. Closed for Onam. Back on Monday!" />
 
       <h3>Delivery & minimum order</h3>
       <label className="switch"><input type="checkbox" checked={f.pickupEnabled} onChange={(e) => set({ pickupEnabled: e.target.checked })} /> Offer pickup</label>
@@ -798,4 +871,30 @@ async function shrinkImage(file: File): Promise<File> {
   } catch {
     return file; // unsupported format in this browser: send as-is, server validates
   }
+}
+
+/** Add / remove holiday dates (shop closed all day). */
+function HolidayPicker({ dates, onChange }: { dates: string[]; onChange: (d: string[]) => void }) {
+  const [pick, setPick] = useState("");
+  const today = new Date().toLocaleDateString("en-CA");
+  const upcoming = dates.filter((d) => d >= today).sort();
+  return (
+    <div>
+      <div className="row" style={{ maxWidth: 360 }}>
+        <input type="date" min={today} value={pick} onChange={(e) => setPick(e.target.value)} />
+        <div style={{ flex: "0 0 auto" }}>
+          <button className="btn light" disabled={!pick || dates.includes(pick)} onClick={() => { onChange([...dates.filter((d) => d >= today), pick]); setPick(""); }}><Icon name="plus" size={16} />Add</button>
+        </div>
+      </div>
+      <div className="tag-pick" style={{ marginTop: 8 }}>
+        {upcoming.length === 0 && <span className="muted" style={{ fontSize: ".85rem" }}>No holidays planned.</span>}
+        {upcoming.map((d) => (
+          <span key={d} className="chip on">
+            {new Date(`${d}T12:00:00`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}
+            <button className="link-like" aria-label={`Remove ${d}`} onClick={() => onChange(dates.filter((x) => x !== d))}><Icon name="x" size={13} /></button>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
 }

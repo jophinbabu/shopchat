@@ -39,3 +39,23 @@
 ## Other open items
 - Business UPI ID for real shops.
 - Job search runs: are they paused? (Jophin to answer.)
+
+---
+# FULL FEATURE BACKLOG (Jophin said "do these all", 9 Dec 2026) – build in batches, test, sync each
+
+## WhatsApp Business setup (Jophin's side)
+- Meta restricts his Facebook account until business verification (both "ShopChat" and new "Jophin Test Kitchen" portfolios show the red banner).
+- Path: Udyam registration -> domain + simple site -> Security Center verification -> new SIM number -> payment method -> permanent system-user token -> webhook -> templates.
+- New test app "ShopChat Test" (app id 1438327181416280, portfolio 1111485508616880, test number +1 555 165 0889, phone id 1446893681849195, WABA 1827890218458565) – blocked by same restriction.
+- Meanwhile test with WHATSAPP_TOKEN empty (dry run, messages in Render logs). Graph version default v21.0 (Meta shows v25.0).
+
+## Batch plan
+1. Reliability: ignore duplicate webhook messages; verify Meta signature (WHATSAPP_APP_SECRET); veg/non-veg + bestseller/spicy tags; per-item notes ("Happy Birthday Anu").
+2. Pre-orders with date & time (cake shops); holiday / special hours; stock counts (auto sold out at 0).
+3. Multi-shop (see top of this file) + onboarding wizard + super-admin panel + landing page.
+4. Payments: Razorpay/Cashfree gateway option (auto-confirm); GST-style bill/invoice; terms page.
+5. Owner tools: staff logins & roles; auto-print new orders; offers/coupons; loyalty; customer broadcasts (opt-in).
+6. Customer: Malayalam UI option; saved addresses; add-to-home-screen (PWA); ratings after delivery.
+7. Delivery: rider link (order + map + Picked up/Delivered); cash collected per rider; live rider location (later).
+8. Your business: subscription billing for shops; referral tracking; daily DB backup; error/uptime monitoring.
+9. Voice commands + WhatsApp tap menus + Quick stock (needs WhatsApp working for the voice/tap parts).

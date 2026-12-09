@@ -22,16 +22,17 @@ export function summaryDue(
 /** Checks every minute. Note: on Render's free plan the server sleeps when idle, so a summary can be skipped. */
 export function startScheduler() {
   const tick = async () => {
-    const shop = await repo.getShopBySlug(config.defaultShopSlug);
-    if (!shop?.dailySummary) return;
+    for (const shop of await repo.allActiveShops()) {
+    if (!shop.dailySummary) continue;
     const day = summaryDue(shop, new Date());
-    if (!day) return;
+    if (!day) continue;
     await repo.updateShop(shop.id, { lastSummaryDate: day }); // mark first, so it is never sent twice
     const { from, to } = dayRange(day, shop.timezone);
     const s = summarize(await repo.ordersBetween(shop.id, from, to), shop.timezone);
     const label = new Date(`${day}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
     await notifyOwnerSummary(shop, label, s);
-    console.log(`[summary] sent daily summary for ${day}`);
+    console.log(`[summary] sent daily summary for ${shop.slug} ${day}`);
+    }
   };
   setInterval(() => tick().catch((e) => console.error("[summary]", e)), 60_000).unref();
 }

@@ -27,8 +27,8 @@ export const loadMe = (): Me => read<Me>(ME_KEY, { name: "", phone: "", address:
 export const saveMe = (me: Me | null) => write(ME_KEY, me);
 
 // ---------- cart (per shop) ----------
-export interface SavedLine { itemId: number; variantId: number | null; qty: number }
-export interface SavedCart { lines: SavedLine[]; fulfilment?: "pickup" | "delivery"; payment?: "cash" | "upi"; note?: string; savedAt: number }
+export interface SavedLine { itemId: number; variantId: number | null; qty: number; note?: string }
+export interface SavedCart { lines: SavedLine[]; fulfilment?: "pickup" | "delivery"; payment?: "cash" | "upi"; note?: string; when?: string; savedAt: number }
 const cartKey = (slug: string) => `shopchat_cart_${slug}`;
 const CART_TTL = 2 * 24 * 3600_000; // forget carts older than 2 days
 

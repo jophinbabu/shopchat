@@ -74,7 +74,7 @@ export function ordersCsv(orders: (OrderLike & { code: string; customerName: str
     fmt(o.createdAt, { year: "numeric", month: "2-digit", day: "2-digit" }),
     fmt(o.createdAt, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
     o.code, o.customerName, `+${o.customerPhone}`, o.fulfilment, o.address ?? "",
-    o.items.map((i) => `${i.qty} x ${i.name}`).join("; "),
+    o.items.map((i) => `${i.qty} x ${i.name}${(i as { note?: string | null }).note ? ` [${(i as { note?: string | null }).note}]` : ""}`).join("; "),
     o.subtotal, o.deliveryFee, o.total, o.status, o.paymentStatus,
   ]);
   const esc = (v: unknown) => {

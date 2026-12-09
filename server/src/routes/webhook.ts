@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import * as repo from "../repo.js";
 import { config } from "../config.js";
 import { extractMessages, logStatuses, mask, wa, type IncomingMessage } from "../lib/whatsapp.js";
@@ -20,19 +21,66 @@ webhookRouter.get("/", (req, res) => {
   res.sendStatus(403);
 });
 
+/** True when the request really comes from Meta (X-Hub-Signature-256 = HMAC-SHA256 of the raw body with the app secret). */
+export function validSignature(rawBody: Buffer | undefined, header: string | undefined, secret: string): boolean {
+  if (!rawBody || !header?.startsWith("sha256=")) return false;
+  const expected = Buffer.from(createHmac("sha256", secret).update(rawBody).digest("hex"));
+  const given = Buffer.from(header.slice(7));
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+/** Meta re-sends a message when we answer slowly (e.g. while the free server wakes up). Remember ids for 24 h. */
+const seen = new Map<string, number>();
+export function firstTime(id: string | undefined, now = Date.now()): boolean {
+  if (!id) return true;
+  if (seen.has(id)) return false;
+  seen.set(id, now);
+  if (seen.size > 5000) for (const [k, t] of seen) if (now - t > 86_400_000 || seen.size > 4000) seen.delete(k); else break;
+  return true;
+}
+
+let warnedNoSecret = false;
 webhookRouter.post("/", async (req, res) => {
+  if (config.whatsapp.appSecret) {
+    if (!validSignature((req as any).rawBody, req.get("x-hub-signature-256"), config.whatsapp.appSecret)) {
+      console.warn("[webhook] rejected a call without a valid Meta signature");
+      return res.sendStatus(401);
+    }
+  } else if (!warnedNoSecret) {
+    warnedNoSecret = true;
+    console.warn("[webhook] WHATSAPP_APP_SECRET is not set – webhook signatures are not checked");
+  }
   res.sendStatus(200); // reply fast; Meta retries if we are slow
   logStatuses(req.body);
-  const messages = extractMessages(req.body);
+  const messages = extractMessages(req.body).filter((m) => firstTime(m.id));
   for (const m of messages) console.log(`[webhook] message from ${mask(m.from)}: ${m.location ? "(location)" : m.buttonId ?? (m.text ?? "(non-text)").slice(0, 40)}`);
   for (const msg of messages) {
     handleMessage(msg).catch((e) => console.error("[webhook] error", e));
   }
 });
 
+/** Which shop a WhatsApp message is for. All shops share one number, so: owner -> their shop;
+ *  "AMMAS-KITCHEN" (shop code from the shop's WhatsApp link) -> that shop; otherwise the shop they last ordered from. */
+export async function shopForMessage(msg: IncomingMessage) {
+  const owned = await repo.shopsByOwner(msg.from);
+  if (owned.length) return { shop: owned[0], isOwner: true };
+  const code = msg.text?.trim().toLowerCase().replace(/^(hi|hello|order)\s+/, "").replace(/\s+/g, "-");
+  if (code && /^[a-z0-9-]{3,48}$/.test(code)) {
+    const byCode = await repo.getShopBySlug(code);
+    if (byCode?.status === "active") return { shop: byCode, isOwner: false };
+  }
+  const last = await repo.lastShopForPhone(msg.from);
+  if (last?.status === "active") return { shop: last, isOwner: false };
+  const fallback = await repo.getShopBySlug(config.defaultShopSlug);
+  return fallback?.status === "active" ? { shop: fallback, isOwner: false } : null;
+}
+
 export async function handleMessage(msg: IncomingMessage) {
-  const shop = await repo.getShopBySlug(config.defaultShopSlug);
-  if (!shop) return;
+  const found = await shopForMessage(msg);
+  if (!found) {
+    return wa.text(msg.from, "Hi! 👋 To order, open the link or scan the QR code from the shop. Each shop's link opens its menu.");
+  }
+  const { shop } = found;
   await repo.touchContact(shop.id, msg.from, { name: msg.name, inbound: true }); // opens the 24-hour reply window
   const storeUrl = `${config.publicBaseUrl}/s/${shop.slug}`;
 

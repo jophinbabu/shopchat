@@ -7,6 +7,8 @@ export interface CatalogItem {
   name: string;
   price: number;
   isAvailable: boolean;
+  stockQty?: number | null; // null/undefined = unlimited
+  leadHours?: number;
   variants: { id: number; name: string; price: number }[];
 }
 
@@ -14,6 +16,7 @@ export interface CartLine {
   itemId: number;
   variantId?: number | null;
   qty: number;
+  note?: string | null;
 }
 
 export interface PricedLine {
@@ -21,11 +24,12 @@ export interface PricedLine {
   name: string;
   unitPrice: number;
   qty: number;
+  note?: string | null;
 }
 
 export class PricingError extends Error {}
 
-export function priceCart(cart: CartLine[], catalog: CatalogItem[]): { lines: PricedLine[]; total: number } {
+export function priceCart(cart: CartLine[], catalog: CatalogItem[]): { lines: PricedLine[]; total: number; leadHours: number } {
   if (!cart.length) throw new PricingError("Cart is empty");
   const byId = new Map(catalog.map((i) => [i.id, i]));
   const lines: PricedLine[] = [];
@@ -46,11 +50,22 @@ export function priceCart(cart: CartLine[], catalog: CatalogItem[]): { lines: Pr
       name = `${item.name} (${variant.name})`;
       unitPrice = variant.price;
     }
-    lines.push({ itemId: item.id, name, unitPrice, qty: line.qty });
+    const note = line.note?.trim().slice(0, 140) || null;
+    lines.push({ itemId: item.id, name, unitPrice, qty: line.qty, ...(note ? { note } : {}) });
   }
 
+  // stock: all lines of the same item (e.g. Half + Full) share one count
+  const wanted = new Map<number, number>();
+  for (const l of lines) wanted.set(l.itemId, (wanted.get(l.itemId) ?? 0) + l.qty);
+  for (const [id, qty] of wanted) {
+    const item = byId.get(id)!;
+    if (item.stockQty != null && qty > item.stockQty) {
+      throw new PricingError(item.stockQty > 0 ? `Only ${item.stockQty} ${item.name} left` : `${item.name} is out of stock`);
+    }
+  }
+  const leadHours = Math.max(0, ...lines.map((l) => byId.get(l.itemId)?.leadHours ?? 0));
   const total = Math.round(lines.reduce((s, l) => s + l.unitPrice * l.qty, 0) * 100) / 100;
-  return { lines, total };
+  return { lines, total, leadHours };
 }
 
 /** Short human-friendly order code, e.g. "K7P2" (no 0/O/1/I to avoid confusion). */

@@ -17,7 +17,8 @@ type OrderWithItems = {
   note: string | null;
   total: number;
   deliveryFee?: number;
-  items: { name: string; qty: number; unitPrice: number }[];
+  items: { name: string; qty: number; unitPrice: number; note?: string | null }[];
+  scheduledFor?: Date | null;
 };
 type ShopLite = { id: number; name: string; slug: string; ownerPhone: string; currency: string; prepMinutes?: number; timezone?: string };
 type RiderLite = { name: string; phone: string; vehicleType: string; vehicleNumber: string | null } | null | undefined;
@@ -26,12 +27,17 @@ const VEHICLE_ICON: Record<string, string> = { bike: "🏍️", scooter: "🛵",
 export const money = (n: number, currency: string) =>
   currency === "INR" ? `₹${n.toFixed(n % 1 ? 2 : 0)}` : `${currency} ${n.toFixed(2)}`;
 
-export function orderSummary(order: OrderWithItems, currency: string): string {
-  const lines = order.items.map((i) => `• ${i.qty} × ${i.name} – ${money(i.unitPrice * i.qty, currency)}`);
+/** "Sat 14 Dec, 5:00 pm" in the shop's time zone. */
+export const whenText = (d: Date, timezone = "Asia/Kolkata") =>
+  d.toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: timezone });
+
+export function orderSummary(order: OrderWithItems, currency: string, timezone?: string): string {
+  const lines = order.items.map((i) => `• ${i.qty} × ${i.name} – ${money(i.unitPrice * i.qty, currency)}${i.note ? `\n   ✏️ ${i.note}` : ""}`);
   return [
     ...lines,
     order.deliveryFee ? `Delivery fee – ${money(order.deliveryFee, currency)}` : "",
     `*Total: ${money(order.total, currency)}*`,
+    order.scheduledFor ? `🗓️ *For: ${whenText(order.scheduledFor, timezone)}*` : "",
     order.fulfilment === "delivery" ? `Delivery to: ${order.address ?? "-"}` : "Pickup",
     order.note ? `Note: ${order.note}` : "",
   ]
@@ -45,15 +51,15 @@ async function smartSend(shopId: number, to: string, text: string, template: { n
   return wa.template(to, template.name, template.params);
 }
 
-const itemsShort = (o: OrderWithItems) => o.items.map((i) => `${i.qty} × ${i.name}`).join(", ").slice(0, 200);
+const itemsShort = (o: OrderWithItems) => o.items.map((i) => `${i.qty} × ${i.name}${i.note ? ` (${i.note})` : ""}`).join(", ").slice(0, 200);
 
 export async function notifyOwnerNewOrder(shop: ShopLite, order: OrderWithItems) {
   const dashboard = `${config.publicBaseUrl}/admin`;
   await smartSend(
     shop.id,
     shop.ownerPhone,
-    `🛒 *New order #${order.code}*\nFrom: ${order.customerName} (+${order.customerPhone})\n\n${orderSummary(order, shop.currency)}\n\nOpen dashboard: ${dashboard}`,
-    { name: TEMPLATES.newOrder, params: [order.code, order.customerName, `+${order.customerPhone}`, itemsShort(order), money(order.total, shop.currency), dashboard] },
+    `🛒 *New ${order.scheduledFor ? "PRE-ORDER" : "order"} #${order.code}*\nFrom: ${order.customerName} (+${order.customerPhone})\n\n${orderSummary(order, shop.currency, shop.timezone)}\n\nOpen dashboard: ${dashboard}`,
+    { name: TEMPLATES.newOrder, params: [order.code, order.customerName, `+${order.customerPhone}`, (order.scheduledFor ? `For ${whenText(order.scheduledFor, shop.timezone)}: ` : "") + itemsShort(order), money(order.total, shop.currency), dashboard] },
   );
 }
 
@@ -62,7 +68,7 @@ export async function notifyCustomerConfirmation(shop: ShopLite, order: OrderWit
   await smartSend(
     shop.id,
     order.customerPhone,
-    `Thanks ${order.customerName}! 🙏 Your order *#${order.code}* at ${shop.name} is received.\n\n${orderSummary(order, shop.currency)}\n\nTrack it: ${track}`,
+    `Thanks ${order.customerName}! 🙏 Your order *#${order.code}* at ${shop.name} is received.\n\n${orderSummary(order, shop.currency, shop.timezone)}\n\nTrack it: ${track}`,
     { name: TEMPLATES.orderReceived, params: [order.customerName, order.code, shop.name, money(order.total, shop.currency), track] },
   );
 }

@@ -17,6 +17,8 @@ export const config = {
     graphVersion: process.env.WHATSAPP_GRAPH_VERSION ?? "v21.0",
     // WhatsApp Business Account ID (Meta → WhatsApp → API Setup), needed to create message templates.
     wabaId: process.env.WHATSAPP_WABA_ID ?? "",
+    // Meta app → App settings → Basic → App secret. When set, webhook calls without Meta's signature are rejected.
+    appSecret: process.env.WHATSAPP_APP_SECRET ?? "",
   },
 
   gemini: {

@@ -3,7 +3,7 @@ import { z } from "zod";
 import * as repo from "../repo.js";
 import { priceCart, PricingError, orderCode } from "../lib/pricing.js";
 import { upiLink, UPI_REF } from "../lib/upi.js";
-import { applyShopRules, closedMessage, openNow, RuleError } from "../lib/shopRules.js";
+import { applyShopRules, closedMessage, holidayDates, openNow, preorderSlots, RuleError, scheduleProblem } from "../lib/shopRules.js";
 import { events } from "../lib/events.js";
 import { hit } from "../lib/rateLimit.js";
 import { estimateArrival, isValidPoint, roadKm, type Vehicle } from "../lib/geo.js";
@@ -27,7 +27,8 @@ function rememberKey(key: string, code: string) {
 /** Menu for the web store. */
 publicRouter.get("/shops/:slug/menu", async (req, res) => {
   const shop = await repo.getShopBySlug(req.params.slug);
-  if (!shop) return res.status(404).json({ error: "Shop not found" });
+  if (!shop || shop.status === "pending") return res.status(404).json({ error: "Shop not found" });
+  if (shop.status === "suspended") return res.status(410).json({ error: "This shop isn't taking online orders right now." });
   const menu = await repo.getMenu(shop.id);
   res.json({
     shop: {
@@ -48,6 +49,10 @@ publicRouter.get("/shops/:slug/menu", async (req, res) => {
       deliveryRadiusKm: shop.deliveryRadiusKm,
       feePerKm: shop.feePerKm,
       prepMinutes: effectivePrep(shop),
+      preorderDays: shop.preorderDays,
+      // time choices for "order for later" (prep time only; items with advance notice are filtered on the phone)
+      preorderSlots: preorderSlots({ ...shop, prepMinutes: effectivePrep(shop) }),
+      holidays: holidayDates(shop),
       busy: isBusy(shop) ? { extraMinutes: shop.busyExtraMinutes, until: shop.busyUntil } : null,
       deliveryPausedUntil: isDeliveryPaused(shop) ? shop.deliveryPausedUntil : null,
       deliveryPausedText: isDeliveryPaused(shop) ? `Delivery is paused until ${clockTime(shop.deliveryPausedUntil!, shop.timezone)}` : null,
@@ -66,6 +71,10 @@ publicRouter.get("/shops/:slug/menu", async (req, res) => {
       description: i.description,
       price: i.price,
       photoUrl: i.photoUrl,
+      foodType: i.foodType,
+      stockQty: i.stockQty,
+      leadHours: i.leadHours,
+      tags: i.tags ? i.tags.split(",") : [],
       isAvailable: i.isAvailable,
       variants: i.variants.map((v) => ({ id: v.id, name: v.name, price: v.price })),
     })),
@@ -86,10 +95,11 @@ const OrderBody = z.object({
   lat: z.number().min(-90).max(90).optional().nullable(),
   lng: z.number().min(-180).max(180).optional().nullable(),
   paymentMethod: z.enum(["cash", "upi"]).optional(),
+  scheduledFor: z.string().datetime().nullable().optional(), // pre-order: wanted at this time
   clientKey: z.string().regex(/^[a-zA-Z0-9-]{8,64}$/).optional(), // same key = same order (safe retries)
   website: z.string().optional(), // honeypot: hidden field real people leave empty
   items: z
-    .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int() }))
+    .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int(), note: z.string().max(140).nullable().optional() }))
     .min(1, "Cart is empty")
     .max(50),
 });
@@ -97,12 +107,14 @@ const OrderBody = z.object({
 /** Place an order from the web store. */
 publicRouter.post("/shops/:slug/orders", async (req, res) => {
   const shop = await repo.getShopBySlug(req.params.slug);
-  if (!shop) return res.status(404).json({ error: "Shop not found" });
-  if (!openNow(shop)) return res.status(409).json({ error: closedMessage(shop) });
-
+  if (!shop || shop.status === "pending") return res.status(404).json({ error: "Shop not found" });
+  if (shop.status === "suspended") return res.status(410).json({ error: "This shop isn't taking online orders right now." });
   const parsed = OrderBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid order" });
   const body = parsed.data;
+  const scheduledFor = body.scheduledFor ? new Date(body.scheduledFor) : null;
+  // orders "as soon as possible" need the shop open now; orders for later only need a valid future time
+  if (!scheduledFor && !openNow(shop)) return res.status(409).json({ error: closedMessage(shop) });
   // Retried request (double tap, network drop): return the order we already created.
   const seen = body.clientKey ? recentKeys.get(`${shop.id}:${body.clientKey}`) : undefined;
   if (seen && Date.now() - seen.at < 30 * 60_000) {
@@ -130,6 +142,13 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
     if (e instanceof PricingError) return res.status(400).json({ error: e.message });
     throw e;
   }
+  if (scheduledFor) {
+    const problem = scheduleProblem({ ...shop, prepMinutes: effectivePrep(shop) }, scheduledFor, priced.leadHours);
+    if (problem) return res.status(400).json({ error: problem });
+  } else if (priced.leadHours > 0) {
+    const item = catalog.find((i) => (i.leadHours ?? 0) === priced.leadHours)?.name ?? "An item";
+    return res.status(400).json({ error: `${item} needs ${priced.leadHours} hours' notice. Choose "Order for later" and pick a time.` });
+  }
 
   // Distance from the shop (only for delivery, only when both locations are known).
   const point = body.fulfilment === "delivery" && body.lat != null && body.lng != null ? { lat: body.lat, lng: body.lng } : null;
@@ -153,7 +172,9 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
   let code = orderCode();
   while (await repo.codeExists(code)) code = orderCode();
 
-  const order = await repo.createOrder(
+  let order;
+  try {
+  order = await repo.createOrder(
     {
       shopId: shop.id,
       code,
@@ -170,9 +191,14 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
       subtotal: money.subtotal,
       deliveryFee: money.deliveryFee,
       total: money.total,
+      scheduledFor,
     },
     priced.lines,
   );
+  } catch (e) {
+    if (e instanceof repo.StockError) return res.status(409).json({ error: e.message });
+    throw e;
+  }
 
   if (body.clientKey) rememberKey(`${shop.id}:${body.clientKey}`, order.code);
   repo.touchContact(shop.id, customerPhone, { name: body.customerName }).catch((e) => console.error(e));
@@ -197,7 +223,9 @@ function publicOrder(
   shop: { name: string; slug: string; currency: string; upiId: string | null; prepMinutes: number; ownerPhone: string },
 ) {
   const rider = order.status === "out_for_delivery" && order.rider ? order.rider : null;
-  const eta = estimateArrival(order, "busyExtraMinutes" in shop ? effectivePrep(shop as any) : shop.prepMinutes, (rider?.vehicleType as Vehicle) ?? "bike");
+  const eta = order.scheduledFor && !["completed", "cancelled"].includes(order.status) && order.status !== "out_for_delivery"
+    ? { at: order.scheduledFor, minutes: Math.max(0, Math.round((order.scheduledFor.getTime() - Date.now()) / 60_000)) }
+    : estimateArrival(order, "busyExtraMinutes" in shop ? effectivePrep(shop as any) : shop.prepMinutes, (rider?.vehicleType as Vehicle) ?? "bike");
   const cancelDeadline = new Date(order.createdAt.getTime() + CANCEL_WINDOW_MS);
   return {
     code: order.code,
@@ -213,6 +241,7 @@ function publicOrder(
     createdAt: order.createdAt,
     distanceKm: order.distanceKm,
     cancelledBy: order.cancelledBy,
+    scheduledFor: order.scheduledFor,
     canCancelUntil: order.status === "new" && cancelDeadline.getTime() > Date.now() ? cancelDeadline : null,
     hasLocation: order.lat != null,
     eta: eta ? { at: eta.at, minutes: eta.minutes } : null,
@@ -220,7 +249,7 @@ function publicOrder(
     shopPhone: shop.ownerPhone,
     currency: shop.currency,
     shopName: shop.name,
-    items: order.items.map((i) => ({ itemId: i.itemId, name: i.name, qty: i.qty, unitPrice: i.unitPrice })),
+    items: order.items.map((i) => ({ itemId: i.itemId, name: i.name, qty: i.qty, unitPrice: i.unitPrice, note: i.note })),
     shopSlug: (shop as { slug?: string }).slug ?? null,
     upiLink:
       shop.upiId && shop.currency === "INR" && order.paymentMethod === "upi"
@@ -256,6 +285,7 @@ publicRouter.post("/orders/:code/cancel", async (req, res) => {
     return res.status(409).json({ error: "The 2-minute cancel time is over. Please call the shop." });
   }
   const updated = await repo.updateOrder(order.id, { status: "cancelled", cancelledBy: "customer" });
+  await repo.restoreStock(order.items);
   events.emitOrder(order.shopId, { type: "order.cancelled", orderId: order.id, code: order.code });
   notifyOwnerCancelled(order.shop, updated).catch((e) => console.error(e));
   res.json(publicOrder({ ...updated, shop: order.shop } as any, order.shop));

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, money, type PublicOrder } from "../api";
+import { api, money, type PublicOrder, whenText } from "../api";
 import { VEHICLE_LABEL } from "../geo";
 import UpiPay from "../components/UpiPay";
 import Icon, { VEHICLE_ICON_NAME, type IconName } from "../components/Icon";
@@ -13,7 +13,9 @@ const STEP_TEXT: Record<string, string> = { new: "Order placed", accepted: "Acce
 function headline(o: PublicOrder): { title: string; sub: string; icon: IconName; tone: "" | "done" | "bad" } {
   const d = o.fulfilment === "delivery";
   switch (o.status) {
-    case "new": return { title: "Order placed", sub: "Waiting for the shop to accept", icon: "receipt", tone: "" };
+    case "new": return o.scheduledFor
+      ? { title: "Pre-order placed", sub: "Waiting for the shop to confirm", icon: "calendar", tone: "" }
+      : { title: "Order placed", sub: "Waiting for the shop to accept", icon: "receipt", tone: "" };
     case "accepted": return { title: "Preparing your order", sub: "The shop has accepted it", icon: "clock", tone: "" };
     case "ready": return d ? { title: "Packed", sub: "Leaving for delivery soon", icon: "box", tone: "" } : { title: "Ready for pickup", sub: "Show your order number at the counter", icon: "checkCircle", tone: "done" };
     case "out_for_delivery": return { title: "On the way", sub: "Your order has left the shop", icon: o.rider ? VEHICLE_ICON_NAME[o.rider.vehicleType] ?? "scooter" : "scooter", tone: "" };
@@ -117,7 +119,12 @@ export default function OrderStatus() {
             <div className={`s-icon ${h.tone}`}><Icon name={h.icon} size={28} /></div>
             <h2>{h.title}</h2>
             <p>{h.sub}</p>
-            {order.eta && order.status !== "completed" && (
+            {order.scheduledFor && !["completed", "cancelled", "out_for_delivery"].includes(order.status) ? (
+              <>
+                <div className="eta-big tabular" style={{ fontSize: "1.6rem" }}>{whenText(order.scheduledFor)}</div>
+                <p style={{ marginTop: 0 }}>Scheduled {order.fulfilment === "delivery" ? "delivery" : "pickup"} time</p>
+              </>
+            ) : order.eta && order.status !== "completed" && (
               <>
                 <div className="eta-big tabular">{etaTime}</div>
                 <p style={{ marginTop: 0 }}>{order.fulfilment === "delivery" ? "Estimated arrival" : "Estimated ready time"} · about {order.eta.minutes} min</p>
@@ -173,11 +180,12 @@ export default function OrderStatus() {
         {unpaidUpi && order.status !== "cancelled" && <><div className="spacer" /><UpiPay order={order} onUpdate={setOrder} /></>}
 
         <div className="spacer" />
-        <div className="card">
-          <h3 style={{ marginTop: 0 }}>Order summary</h3>
+        <div className="bill order-bill">
+          <div className="bill-shop">{order.shopName}</div>
+          <div className="bill-code">#{order.code}</div>
           {order.items.map((i, k) => (
             <div key={k} className="bill-row" style={{ color: "var(--text)" }}>
-              <span><b style={{ fontWeight: 650 }}>{i.qty} ×</b> {i.name}</span>
+              <span><b style={{ fontWeight: 650 }}>{i.qty} ×</b> {i.name}{i.note && <small className="muted" style={{ display: "block" }}>“{i.note}”</small>}</span>
               <span className="tabular">{money(i.unitPrice * i.qty, order.currency)}</span>
             </div>
           ))}
