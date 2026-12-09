@@ -1,0 +1,15 @@
+{
+  "name": "shopchat",
+  "private": true,
+  "description": "WhatsApp ordering for small shops: web store + owner dashboard + WhatsApp bot + AI menu import",
+  "scripts": {
+    "setup": "npm install --prefix server && npm install --prefix web && npm run setup --prefix server",
+    "dev": "concurrently -n api,web -c green,cyan \"npm run dev --prefix server\" \"npm run dev --prefix web\"",
+    "build": "npm run build --prefix web",
+    "start": "npm run start --prefix server",
+    "test": "npm test --prefix server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

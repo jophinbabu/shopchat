@@ -1,0 +1,551 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { admin, money, type AdminItem, type AdminOrder, type DraftItem, type Shop } from "../api";
+
+const TOKEN_KEY = "shopchat_admin_token";
+type Tab = "orders" | "items" | "import" | "settings";
+
+export default function Admin() {
+  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
+  const [shop, setShop] = useState<Shop | null>(null);
+  const [tab, setTab] = useState<Tab>("orders");
+  const [error, setError] = useState("");
+  const [unseen, setUnseen] = useState(0);
+  const [toast, setToast] = useState("");
+  const client = useMemo(() => admin(token), [token]);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const onNewOrder = useCallback((code: string) => {
+    setToast(`🛒 New order #${code}`);
+    window.setTimeout(() => setToast(""), 8000);
+    if (tabRef.current !== "orders") setUnseen((n) => n + 1);
+  }, []);
+  useEffect(() => { if (tab === "orders") setUnseen(0); }, [tab]);
+
+  useEffect(() => {
+    if (!token) return;
+    client
+      .shop()
+      .then((s) => { setShop(s); setError(""); localStorage.setItem(TOKEN_KEY, token); })
+      .catch((e) => { setShop(null); setError(e.message); });
+  }, [client, token]);
+
+  if (!shop) return <Login error={error} onLogin={setToken} />;
+
+  return (
+    <>
+      <header className="topbar">
+        <div>
+          <h1>{shop.name} · Dashboard</h1>
+          <small>{shop.isOpen ? "🟢 Taking orders" : "🔴 Closed"} · store link: {location.origin}/s/{shop.slug}</small>
+        </div>
+        <button className="btn small light" onClick={() => { localStorage.removeItem(TOKEN_KEY); setToken(""); setShop(null); }}>Log out</button>
+      </header>
+      <div className="page wide">
+        <div className="tabs" style={{ top: 64 }}>
+          {(["orders", "items", "import", "settings"] as Tab[]).map((t) => (
+            <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
+              {{ orders: `🧾 Orders${unseen ? ` (${unseen} new)` : ""}`, items: "📦 Items", import: "📷 Import menu (AI)", settings: "⚙️ Settings" }[t]}
+            </button>
+          ))}
+        </div>
+        {/* Orders stays mounted so alerts keep working while another tab is open */}
+        <div style={{ display: tab === "orders" ? "block" : "none" }}>
+          <Orders client={client} token={token} currency={shop.currency} onNewOrder={onNewOrder} />
+        </div>
+        {tab === "items" && <Items client={client} currency={shop.currency} />}
+        {toast && <div className="toast" onClick={() => { setTab("orders"); setToast(""); }}>{toast}</div>}
+        {tab === "import" && <ImportMenu client={client} onDone={() => setTab("items")} />}
+        {tab === "settings" && <Settings client={client} shop={shop} onSaved={setShop} />}
+      </div>
+    </>
+  );
+}
+
+type Client = ReturnType<typeof admin>;
+
+function Login({ error, onLogin }: { error: string; onLogin: (t: string) => void }) {
+  const [value, setValue] = useState("");
+  return (
+    <div className="page" style={{ maxWidth: 420, paddingTop: 80 }}>
+      <div className="card">
+        <h2 style={{ marginTop: 0 }}>🛍️ ShopChat dashboard</h2>
+        <label>Admin token (ADMIN_TOKEN in server/.env)</label>
+        <input type="password" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && onLogin(value)} />
+        {error && <div className="error">{error}</div>}
+        <div className="spacer" />
+        <button className="btn block" onClick={() => onLogin(value)}>Log in</button>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Orders ----------------
+const NEXT: Record<string, { status: string; label: string }[]> = {
+  new: [{ status: "accepted", label: "Accept" }, { status: "cancelled", label: "Reject" }],
+  accepted: [{ status: "ready", label: "Mark ready" }, { status: "cancelled", label: "Cancel" }],
+  ready: [{ status: "completed", label: "Complete" }],
+  completed: [],
+  cancelled: [],
+};
+const STATUS_BADGE: Record<string, string> = { new: "blue", accepted: "amber", ready: "green", completed: "", cancelled: "red" };
+
+// ---- new-order alert helpers ----
+let audioCtx: AudioContext | null = null;
+function beep() {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  [0, 0.25, 0.5].forEach((d, i) => {
+    const osc = audioCtx!.createOscillator();
+    const gain = audioCtx!.createGain();
+    osc.frequency.value = i === 2 ? 1175 : 880;
+    gain.gain.setValueAtTime(0.0001, t + d);
+    gain.gain.exponentialRampToValueAtTime(0.4, t + d + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + d + 0.2);
+    osc.connect(gain).connect(audioCtx!.destination);
+    osc.start(t + d);
+    osc.stop(t + d + 0.22);
+  });
+}
+
+let titleTimer: number | undefined;
+function flashTitle(text: string) {
+  const original = "ShopChat";
+  window.clearInterval(titleTimer);
+  let on = false;
+  titleTimer = window.setInterval(() => { document.title = (on = !on) ? text : original; }, 1000);
+  const stop = () => { window.clearInterval(titleTimer); document.title = original; window.removeEventListener("focus", stop); };
+  if (document.hasFocus()) window.setTimeout(stop, 6000);
+  window.addEventListener("focus", stop);
+}
+
+function Orders({ client, token, currency, onNewOrder }: { client: Client; token: string; currency: string; onNewOrder: (code: string) => void }) {
+  const [orders, setOrders] = useState<AdminOrder[]>([]);
+  const [filter, setFilter] = useState<"open" | "all">("open");
+  const [error, setError] = useState("");
+  const [live, setLive] = useState(false);
+  const [alertsOn, setAlertsOn] = useState(false);
+  const alertsRef = useRef(false);
+  alertsRef.current = alertsOn;
+  const newOrderRef = useRef(onNewOrder);
+  newOrderRef.current = onNewOrder;
+
+  const load = useCallback(() => client.orders().then(setOrders).catch((e) => setError(e.message)), [client]);
+
+  // Live updates: the server pushes an event the moment an order is placed or changed.
+  useEffect(() => {
+    load();
+    const es = new EventSource(`/api/admin/events?token=${encodeURIComponent(token)}`);
+    es.onopen = () => setLive(true);
+    es.onerror = () => setLive(false); // the browser reconnects on its own
+    es.addEventListener("order", (msg) => {
+      const e = JSON.parse((msg as MessageEvent).data) as { type: string; code: string };
+      load();
+      if (e.type !== "order.created") return;
+      flashTitle(`🛒 New order #${e.code}`);
+      newOrderRef.current(e.code);
+      if (alertsRef.current) {
+        beep();
+        if ("Notification" in window && Notification.permission === "granted" && !document.hasFocus()) {
+          new Notification("New order", { body: `Order #${e.code} just came in`, tag: e.code });
+        }
+      }
+    });
+    const t = setInterval(load, 30000); // safety net if the live connection drops
+    return () => { es.close(); clearInterval(t); };
+  }, [load, token]);
+
+  async function enableAlerts() {
+    if (alertsOn) return setAlertsOn(false);
+    // Browsers only allow sound after a click, so the owner switches it on once.
+    audioCtx ??= new AudioContext();
+    await audioCtx.resume();
+    beep();
+    if ("Notification" in window && Notification.permission === "default") await Notification.requestPermission();
+    setAlertsOn(true);
+  }
+
+  async function update(id: number, body: { status?: string; paymentStatus?: string }) {
+    try {
+      const updated = await client.updateOrder(id, body);
+      setOrders((list) => list.map((o) => (o.id === id ? updated : o)));
+    } catch (e: any) {
+      setError(e.message);
+    }
+  }
+
+  const shown = orders.filter((o) => filter === "all" || ["new", "accepted", "ready"].includes(o.status));
+  const today = orders.filter((o) => new Date(o.createdAt).toDateString() === new Date().toDateString() && o.status !== "cancelled");
+
+  return (
+    <>
+      <div className="toolbar">
+        <div className="seg" style={{ maxWidth: 280 }}>
+          <button className={filter === "open" ? "on" : ""} onClick={() => setFilter("open")}>Open</button>
+          <button className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")}>All</button>
+        </div>
+        <button className={`btn small ${alertsOn ? "" : "light"}`} onClick={enableAlerts} title="Sound + pop-up when a new order arrives">
+          {alertsOn ? "🔔 Alerts on" : "🔕 Turn on alerts"}
+        </button>
+        <span className="muted" title={live ? "New orders appear instantly" : "Reconnecting… (checking every 30 s)"}>
+          {live ? "🟢 Live" : "🟠 Reconnecting"}
+        </span>
+        <span className="muted">Today: {today.length} orders · {money(today.reduce((s, o) => s + o.total, 0), currency)}</span>
+        <button className="btn small light" onClick={load}>Refresh</button>
+      </div>
+      {error && <div className="error">{error}</div>}
+      {shown.length === 0 && <p className="muted">No {filter === "open" ? "open " : ""}orders yet. Share your store link on WhatsApp to get the first one!</p>}
+      <div className="grid">
+        {shown.map((o) => (
+          <div key={o.id} className="card order-card" style={o.status === "new" ? { borderColor: "var(--brand)", borderWidth: 2 } : {}}>
+            <div className="row">
+              <h3>#{o.code}</h3>
+              <div style={{ textAlign: "right" }}><span className={`badge ${STATUS_BADGE[o.status]}`}>{o.status}</span></div>
+            </div>
+            <div className="muted" style={{ fontSize: ".85rem" }}>
+              {o.customerName} · <a href={`https://wa.me/${o.customerPhone}`} target="_blank">+{o.customerPhone}</a> · {new Date(o.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+            </div>
+            <ul>{o.items.map((i) => <li key={i.id}>{i.qty} × {i.name}</li>)}</ul>
+            <div><strong>{money(o.total, currency)}</strong>{o.deliveryFee > 0 ? <span className="muted"> (incl. {money(o.deliveryFee, currency)} delivery)</span> : null} · {o.fulfilment === "delivery" ? `🛵 ${o.address}` : "🏪 Pickup"}</div>
+            {o.note && <div className="notice" style={{ margin: "8px 0 0" }}>📝 {o.note}</div>}
+            <div className="toolbar" style={{ marginBottom: 0 }}>
+              {NEXT[o.status].map((n) => (
+                <button key={n.status} className={`btn small ${n.status === "cancelled" ? "danger" : ""}`} onClick={() => update(o.id, { status: n.status })}>
+                  {n.label}
+                </button>
+              ))}
+              <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
+                {o.paymentStatus === "paid" ? "✅ Paid" : "Mark paid"}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+// ---------------- Items ----------------
+interface ItemForm { id?: number; name: string; category: string; description: string; price: string; photoUrl: string; isAvailable: boolean; variants: { name: string; price: string }[] }
+const emptyForm: ItemForm = { name: "", category: "", description: "", price: "", photoUrl: "", isAvailable: true, variants: [] };
+
+function Items({ client, currency }: { client: Client; currency: string }) {
+  const [items, setItems] = useState<AdminItem[]>([]);
+  const [editing, setEditing] = useState<ItemForm | null>(null);
+  const [error, setError] = useState("");
+  const [q, setQ] = useState("");
+
+  const load = useCallback(() => client.items().then(setItems).catch((e) => setError(e.message)), [client]);
+  useEffect(() => { load(); }, [load]);
+
+  async function toggle(i: AdminItem) {
+    setItems((list) => list.map((x) => (x.id === i.id ? { ...x, isAvailable: !i.isAvailable } : x)));
+    await client.setAvailable(i.id, !i.isAvailable).catch((e) => { setError(e.message); load(); });
+  }
+  async function remove(i: AdminItem) {
+    if (!confirm(`Delete "${i.name}"?`)) return;
+    await client.deleteItem(i.id).then(load).catch((e) => setError(e.message));
+  }
+
+  const shown = items.filter((i) => i.name.toLowerCase().includes(q.toLowerCase()));
+  return (
+    <>
+      <div className="toolbar">
+        <button className="btn" onClick={() => setEditing({ ...emptyForm })}>+ Add item</button>
+        <input style={{ maxWidth: 260 }} placeholder="Search items" value={q} onChange={(e) => setQ(e.target.value)} />
+        <span className="muted">{items.length} items · {items.filter((i) => !i.isAvailable).length} out of stock</span>
+      </div>
+      {error && <div className="error">{error}</div>}
+      <div className="card" style={{ overflowX: "auto" }}>
+        <table>
+          <thead><tr><th>Item</th><th>Category</th><th>Price</th><th>In stock</th><th></th></tr></thead>
+          <tbody>
+            {shown.map((i) => (
+              <tr key={i.id}>
+                <td><strong>{i.name}</strong>{i.description && <div className="muted" style={{ fontSize: ".8rem" }}>{i.description}</div>}</td>
+                <td>{i.category ?? <span className="muted">–</span>}</td>
+                <td>{i.variants.length ? i.variants.map((v) => `${v.name} ${money(v.price, currency)}`).join(" · ") : money(i.price, currency)}</td>
+                <td><label className="switch"><input type="checkbox" checked={i.isAvailable} onChange={() => toggle(i)} />{i.isAvailable ? "Yes" : "No"}</label></td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  <button className="btn small light" onClick={() => setEditing({
+                    id: i.id, name: i.name, category: i.category ?? "", description: i.description ?? "", price: String(i.price),
+                    photoUrl: i.photoUrl ?? "", isAvailable: i.isAvailable, variants: i.variants.map((v) => ({ name: v.name, price: String(v.price) })),
+                  })}>Edit</button>{" "}
+                  <button className="btn small danger" onClick={() => remove(i)}>Delete</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {items.length === 0 && <p className="muted">No items yet. Add one, or use “Import menu (AI)” with a photo of your menu.</p>}
+      </div>
+      {editing && <ItemEditor client={client} form={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} />}
+    </>
+  );
+}
+
+function ItemEditor({ client, form: initial, onClose, onSaved }: { client: Client; form: ItemForm; onClose: () => void; onSaved: () => void }) {
+  const [f, setF] = useState(initial);
+  const [error, setError] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const set = <K extends keyof ItemForm>(k: K, v: ItemForm[K]) => setF((x) => ({ ...x, [k]: v }));
+
+  async function uploadPhoto(file: File | undefined) {
+    if (!file) return;
+    setError("");
+    setUploading(true);
+    try {
+      const small = await shrinkImage(file);
+      set("photoUrl", (await client.uploadPhoto(small)).url);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function save() {
+    setError("");
+    const body = {
+      name: f.name,
+      category: f.category || null,
+      description: f.description || null,
+      price: Number(f.price || 0),
+      photoUrl: f.photoUrl || null,
+      isAvailable: f.isAvailable,
+      variants: f.variants.filter((v) => v.name && v.price !== "").map((v) => ({ name: v.name, price: Number(v.price) })),
+    };
+    try {
+      if (f.id) await client.updateItem(f.id, body);
+      else await client.createItem(body);
+      onSaved();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  }
+
+  return (
+    <div className="sheet-bg" onClick={onClose}>
+      <div className="sheet" onClick={(e) => e.stopPropagation()}>
+        <h2>{f.id ? "Edit item" : "Add item"}</h2>
+        <label>Name</label>
+        <input value={f.name} onChange={(e) => set("name", e.target.value)} />
+        <div className="row">
+          <div><label>Category</label><input value={f.category} onChange={(e) => set("category", e.target.value)} placeholder="e.g. Snacks" /></div>
+          <div><label>Price {f.variants.length ? "(uses options)" : ""}</label><input type="number" min="0" value={f.price} disabled={f.variants.length > 0} onChange={(e) => set("price", e.target.value)} /></div>
+        </div>
+        <label>Description (optional)</label>
+        <input value={f.description} onChange={(e) => set("description", e.target.value)} />
+        <label>Photo (optional)</label>
+        <div className="photo-pick">
+          {f.photoUrl ? <img src={f.photoUrl} alt="" /> : <div className="photo-empty">📷</div>}
+          <div>
+            <label className="btn small light" style={{ display: "inline-block", margin: 0 }}>
+              {uploading ? "Uploading…" : f.photoUrl ? "Change photo" : "Take / choose photo"}
+              <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" hidden disabled={uploading}
+                onChange={(e) => { uploadPhoto(e.target.files?.[0]); e.target.value = ""; }} />
+            </label>{" "}
+            {f.photoUrl && <button className="btn small light" onClick={() => set("photoUrl", "")}>Remove</button>}
+            <details style={{ marginTop: 6 }}>
+              <summary className="muted" style={{ fontSize: ".8rem", cursor: "pointer" }}>or paste an image link</summary>
+              <input value={f.photoUrl} onChange={(e) => set("photoUrl", e.target.value)} placeholder="https://…" />
+            </details>
+          </div>
+        </div>
+        <label>Options with their own price (Half/Full, 500g/1kg…)</label>
+        {f.variants.map((v, k) => (
+          <div key={k} className="row" style={{ marginBottom: 6 }}>
+            <input value={v.name} placeholder="Option" onChange={(e) => set("variants", f.variants.map((x, j) => (j === k ? { ...x, name: e.target.value } : x)))} />
+            <input type="number" min="0" value={v.price} placeholder="Price" onChange={(e) => set("variants", f.variants.map((x, j) => (j === k ? { ...x, price: e.target.value } : x)))} />
+            <button className="btn small light" style={{ flex: "0 0 auto" }} onClick={() => set("variants", f.variants.filter((_, j) => j !== k))}>✕</button>
+          </div>
+        ))}
+        <button className="btn small ghost" onClick={() => set("variants", [...f.variants, { name: "", price: "" }])}>+ Add option</button>
+        <div className="spacer" />
+        <label className="switch"><input type="checkbox" checked={f.isAvailable} onChange={(e) => set("isAvailable", e.target.checked)} /> In stock</label>
+        {error && <div className="error">{error}</div>}
+        <div className="spacer" />
+        <div className="row">
+          <button className="btn light" onClick={onClose}>Cancel</button>
+          <button className="btn" onClick={save} disabled={!f.name}>Save</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- AI menu import ----------------
+function ImportMenu({ client, onDone }: { client: Client; onDone: () => void }) {
+  const [draft, setDraft] = useState<DraftItem[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [preview, setPreview] = useState("");
+
+  async function read(file: File) {
+    setBusy(true);
+    setError("");
+    setDraft(null);
+    setPreview(URL.createObjectURL(file));
+    try {
+      const { items } = await client.readMenuPhoto(file);
+      if (!items.length) setError("Couldn't read any items. Try a clearer, straight photo with good light.");
+      setDraft(items);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const edit = (k: number, patch: Partial<DraftItem>) => setDraft((d) => d!.map((x, j) => (j === k ? { ...x, ...patch } : x)));
+
+  async function save() {
+    if (!draft?.length) return;
+    setBusy(true);
+    try {
+      const { created } = await client.commitMenu(draft);
+      alert(`${created} items added to your menu`);
+      onDone();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h2 style={{ marginTop: 0 }}>📷 Add items from a menu photo</h2>
+      <p className="muted">Take a clear photo of your menu or price board. AI reads the items and prices, you check them, then save. Nothing is saved until you press “Save to menu”.</p>
+      <input type="file" accept="image/*" capture="environment" onChange={(e) => e.target.files?.[0] && read(e.target.files[0])} />
+      {preview && <img src={preview} alt="menu" style={{ maxWidth: 260, marginTop: 12, borderRadius: 10 }} />}
+      {busy && <p className="muted">Reading your menu… (5–20 seconds)</p>}
+      {error && <div className="error">{error}</div>}
+      {draft && draft.length > 0 && (
+        <>
+          <h3>Check these {draft.length} items</h3>
+          <div style={{ overflowX: "auto" }}>
+            <table>
+              <thead><tr><th>Name</th><th>Category</th><th>Price / options</th><th></th></tr></thead>
+              <tbody>
+                {draft.map((it, k) => (
+                  <tr key={k}>
+                    <td><input value={it.name} onChange={(e) => edit(k, { name: e.target.value })} /></td>
+                    <td><input value={it.category ?? ""} onChange={(e) => edit(k, { category: e.target.value })} /></td>
+                    <td>
+                      {it.variants.length ? (
+                        it.variants.map((v, j) => (
+                          <div key={j} className="row" style={{ marginBottom: 4 }}>
+                            <input value={v.name} onChange={(e) => edit(k, { variants: it.variants.map((x, i) => (i === j ? { ...x, name: e.target.value } : x)) })} />
+                            <input type="number" value={v.price} onChange={(e) => edit(k, { variants: it.variants.map((x, i) => (i === j ? { ...x, price: Number(e.target.value) } : x)) })} />
+                          </div>
+                        ))
+                      ) : (
+                        <input type="number" value={it.price ?? ""} onChange={(e) => edit(k, { price: e.target.value === "" ? null : Number(e.target.value) })} />
+                      )}
+                    </td>
+                    <td><button className="btn small light" onClick={() => setDraft(draft.filter((_, j) => j !== k))}>✕</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="spacer" />
+          <button className="btn" disabled={busy} onClick={save}>Save {draft.length} items to menu</button>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------- Settings ----------------
+function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSaved: (s: Shop) => void }) {
+  const [f, setF] = useState({
+    name: shop.name, ownerPhone: shop.ownerPhone, currency: shop.currency, upiId: shop.upiId ?? "", isOpen: shop.isOpen,
+    openTime: shop.openTime ?? "", closeTime: shop.closeTime ?? "", timezone: shop.timezone,
+    pickupEnabled: shop.pickupEnabled, deliveryEnabled: shop.deliveryEnabled,
+    deliveryFee: String(shop.deliveryFee ?? 0), freeDeliveryAbove: shop.freeDeliveryAbove == null ? "" : String(shop.freeDeliveryAbove),
+    minOrder: String(shop.minOrder ?? 0),
+  });
+  const [msg, setMsg] = useState("");
+  const set = (patch: Partial<typeof f>) => setF((x) => ({ ...x, ...patch }));
+  async function save() {
+    try {
+      onSaved(await client.updateShop({
+        ...f,
+        upiId: f.upiId || null,
+        openTime: f.openTime || null,
+        closeTime: f.closeTime || null,
+        deliveryFee: Number(f.deliveryFee || 0),
+        freeDeliveryAbove: f.freeDeliveryAbove === "" ? null : Number(f.freeDeliveryAbove),
+        minOrder: Number(f.minOrder || 0),
+      }));
+      setMsg("Saved ✅");
+    } catch (e: any) {
+      setMsg(e.message);
+    }
+  }
+  const timezones = ["Asia/Kolkata", "Asia/Dubai", "Asia/Riyadh", "Asia/Qatar", "Asia/Muscat", "Asia/Kuwait", "Asia/Bahrain"];
+  if (!timezones.includes(f.timezone)) timezones.push(f.timezone);
+  return (
+    <div className="card" style={{ maxWidth: 560 }}>
+      <h3 style={{ marginTop: 0 }}>Shop</h3>
+      <label>Shop name</label>
+      <input value={f.name} onChange={(e) => set({ name: e.target.value })} />
+      <label>Owner WhatsApp number (with country code, e.g. 919876543210)</label>
+      <input value={f.ownerPhone} onChange={(e) => set({ ownerPhone: e.target.value })} />
+      <div className="row">
+        <div><label>Currency</label>
+          <select value={f.currency} onChange={(e) => set({ currency: e.target.value })}>
+            {["INR", "AED", "SAR", "QAR", "OMR", "KWD", "BHD"].map((c) => <option key={c}>{c}</option>)}
+          </select>
+        </div>
+        <div><label>UPI ID (India only)</label><input value={f.upiId} onChange={(e) => set({ upiId: e.target.value })} placeholder="shop@okicici" /></div>
+      </div>
+
+      <h3>Opening hours</h3>
+      <label className="switch"><input type="checkbox" checked={f.isOpen} onChange={(e) => set({ isOpen: e.target.checked })} /> Taking orders (turn off to close for the day)</label>
+      <div className="row">
+        <div><label>Opens at</label><input type="time" value={f.openTime} onChange={(e) => set({ openTime: e.target.value })} /></div>
+        <div><label>Closes at</label><input type="time" value={f.closeTime} onChange={(e) => set({ closeTime: e.target.value })} /></div>
+        <div><label>Time zone</label>
+          <select value={f.timezone} onChange={(e) => set({ timezone: e.target.value })}>
+            {timezones.map((z) => <option key={z}>{z}</option>)}
+          </select>
+        </div>
+      </div>
+      <p className="muted" style={{ fontSize: ".8rem", margin: "4px 0 0" }}>Leave both times empty to stay open all day. A closing time earlier than opening (e.g. 18:00–02:00) means past midnight.</p>
+
+      <h3>Delivery & minimum order</h3>
+      <label className="switch"><input type="checkbox" checked={f.pickupEnabled} onChange={(e) => set({ pickupEnabled: e.target.checked })} /> Offer pickup</label>
+      <label className="switch"><input type="checkbox" checked={f.deliveryEnabled} onChange={(e) => set({ deliveryEnabled: e.target.checked })} /> Offer delivery</label>
+      <div className="row">
+        <div><label>Delivery fee</label><input type="number" min="0" value={f.deliveryFee} disabled={!f.deliveryEnabled} onChange={(e) => set({ deliveryFee: e.target.value })} /></div>
+        <div><label>Free delivery above (optional)</label><input type="number" min="0" value={f.freeDeliveryAbove} disabled={!f.deliveryEnabled} placeholder="e.g. 500" onChange={(e) => set({ freeDeliveryAbove: e.target.value })} /></div>
+        <div><label>Minimum order</label><input type="number" min="0" value={f.minOrder} onChange={(e) => set({ minOrder: e.target.value })} placeholder="0 = none" /></div>
+      </div>
+
+      <div className="spacer" />
+      <button className="btn" onClick={save}>Save settings</button> <span className="muted">{msg}</span>
+      <p className="muted" style={{ fontSize: ".85rem" }}>
+        Tip: the owner can also send WhatsApp commands to the shop number: <code>out biryani</code>, <code>in biryani</code>, <code>price porotta 15</code>, <code>orders</code>, <code>close</code>, <code>open</code>.
+      </p>
+    </div>
+  );
+}
+
+/** Resize big phone photos (often 3–8 MB) to max 1200px JPEG before uploading. */
+async function shrinkImage(file: File): Promise<File> {
+  if (file.size < 400_000) return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bmp.width * scale);
+    canvas.height = Math.round(bmp.height * scale);
+    canvas.getContext("2d")!.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.82));
+    return blob ? new File([blob], "photo.jpg", { type: "image/jpeg" }) : file;
+  } catch {
+    return file; // unsupported format in this browser: send as-is, server validates
+  }
+}

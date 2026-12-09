@@ -1,0 +1,42 @@
+# Render Blueprint: one free web service that runs the API and serves the web app.
+# Render dashboard -> New -> Blueprint -> pick this GitHub repo. See docs/DEPLOY.md.
+services:
+  - type: web
+    name: shopchat
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install --include=dev --prefix server && npm install --include=dev --prefix web && npm run build
+    startCommand: npm run db:migrate --prefix server && npm run db:seed --prefix server && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: ADMIN_TOKEN
+        generateValue: true # your dashboard password; copy it from Render -> Environment
+      - key: DATABASE_URL
+        sync: false # libsql://<your-db>.turso.io
+      - key: DATABASE_AUTH_TOKEN
+        sync: false
+      - key: DEFAULT_SHOP_SLUG
+        value: demo-shop
+      - key: SHOP_NAME
+        value: Demo Shop
+      - key: SHOP_CURRENCY
+        value: INR
+      - key: OWNER_PHONE
+        sync: false # with country code, e.g. 9198XXXXXXXX
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_VERIFY_TOKEN
+        generateValue: true
+      - key: WHATSAPP_GRAPH_VERSION
+        value: v21.0

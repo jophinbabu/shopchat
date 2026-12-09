@@ -1,0 +1,128 @@
+import { sqliteTable, integer, text, real, blob, uniqueIndex, index } from "drizzle-orm/sqlite-core";
+import { relations, sql } from "drizzle-orm";
+
+/**
+ * ShopChat database schema (Drizzle ORM).
+ * Local: SQLite file (zero setup). Production: Turso (hosted libSQL, free tier) with the same code,
+ * or port to PostgreSQL by switching to drizzle-orm/pg-core.
+ */
+const now = sql`(unixepoch() * 1000)`;
+
+export const shops = sqliteTable("shops", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  slug: text("slug").notNull().unique(), // used in the store link /s/<slug>
+  name: text("name").notNull(),
+  ownerPhone: text("owner_phone").notNull(), // digits with country code, e.g. 919876543210
+  currency: text("currency").notNull().default("INR"),
+  upiId: text("upi_id"), // e.g. shopname@okicici, used for UPI payment links
+  isOpen: integer("is_open", { mode: "boolean" }).notNull().default(true), // manual open/close switch
+  // Opening hours in the shop's local time, "HH:MM". Empty = open all day. Close earlier than open = past midnight.
+  openTime: text("open_time"),
+  closeTime: text("close_time"),
+  timezone: text("timezone").notNull().default("Asia/Kolkata"),
+  pickupEnabled: integer("pickup_enabled", { mode: "boolean" }).notNull().default(true),
+  deliveryEnabled: integer("delivery_enabled", { mode: "boolean" }).notNull().default(true),
+  deliveryFee: real("delivery_fee").notNull().default(0),
+  freeDeliveryAbove: real("free_delivery_above"), // e.g. free delivery for orders above 500
+  minOrder: real("min_order").notNull().default(0), // minimum item total to place an order
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+});
+
+export const categories = sqliteTable(
+  "categories",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    sortOrder: integer("sort_order").notNull().default(0),
+  },
+  (t) => [uniqueIndex("categories_shop_name").on(t.shopId, t.name)],
+);
+
+export const items = sqliteTable(
+  "items",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+    categoryId: integer("category_id").references(() => categories.id, { onDelete: "set null" }),
+    name: text("name").notNull(),
+    description: text("description"),
+    price: real("price").notNull().default(0), // base price (lowest variant price if it has variants)
+    photoUrl: text("photo_url"),
+    isAvailable: integer("is_available", { mode: "boolean" }).notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+  },
+  (t) => [index("items_shop").on(t.shopId)],
+);
+
+export const itemVariants = sqliteTable("item_variants", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  itemId: integer("item_id").notNull().references(() => items.id, { onDelete: "cascade" }),
+  name: text("name").notNull(), // Half / Full / 500g / 1kg
+  price: real("price").notNull(),
+});
+
+export const orders = sqliteTable(
+  "orders",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+    code: text("code").notNull().unique(), // short code shown to the customer, e.g. K7P2
+    customerName: text("customer_name").notNull(),
+    customerPhone: text("customer_phone").notNull(),
+    fulfilment: text("fulfilment").notNull().default("pickup"), // pickup | delivery
+    address: text("address"),
+    note: text("note"),
+    status: text("status").notNull().default("new"), // new | accepted | ready | completed | cancelled
+    paymentStatus: text("payment_status").notNull().default("unpaid"), // unpaid | paid
+    subtotal: real("subtotal").notNull().default(0), // items only
+    deliveryFee: real("delivery_fee").notNull().default(0),
+    total: real("total").notNull(), // subtotal + delivery fee
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(now),
+  },
+  (t) => [index("orders_shop_created").on(t.shopId, t.createdAt)],
+);
+
+export const orderItems = sqliteTable("order_items", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  orderId: integer("order_id").notNull().references(() => orders.id, { onDelete: "cascade" }),
+  itemId: integer("item_id").references(() => items.id, { onDelete: "set null" }),
+  name: text("name").notNull(), // snapshot of item + variant name at order time
+  unitPrice: real("unit_price").notNull(),
+  qty: integer("qty").notNull(),
+});
+
+export const shopsRelations = relations(shops, ({ many }) => ({
+  categories: many(categories),
+  items: many(items),
+  orders: many(orders),
+}));
+export const categoriesRelations = relations(categories, ({ one, many }) => ({
+  shop: one(shops, { fields: [categories.shopId], references: [shops.id] }),
+  items: many(items),
+}));
+export const itemsRelations = relations(items, ({ one, many }) => ({
+  shop: one(shops, { fields: [items.shopId], references: [shops.id] }),
+  category: one(categories, { fields: [items.categoryId], references: [categories.id] }),
+  variants: many(itemVariants),
+}));
+export const itemVariantsRelations = relations(itemVariants, ({ one }) => ({
+  item: one(items, { fields: [itemVariants.itemId], references: [items.id] }),
+}));
+export const ordersRelations = relations(orders, ({ one, many }) => ({
+  shop: one(shops, { fields: [orders.shopId], references: [shops.id] }),
+  items: many(orderItems),
+}));
+export const orderItemsRelations = relations(orderItems, ({ one }) => ({
+  order: one(orders, { fields: [orderItems.orderId], references: [orders.id] }),
+}));
+
+/** Uploaded item photos, kept in the database so they survive restarts on free hosting. */
+export const photos = sqliteTable("photos", {
+  name: text("name").primaryKey(), // e.g. "90b7…e2.jpg"
+  mime: text("mime").notNull(),
+  data: blob("data", { mode: "buffer" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+});

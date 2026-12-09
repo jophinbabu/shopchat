@@ -1,0 +1,206 @@
+import { Router, type Request, type Response, type NextFunction } from "express";
+import multer from "multer";
+import { timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+import * as repo from "../repo.js";
+import { config } from "../config.js";
+import { readMenuPhoto } from "../lib/gemini.js";
+import { DraftItem } from "../lib/menuParse.js";
+import { notifyCustomerStatus } from "../lib/notify.js";
+import { events } from "../lib/events.js";
+import { HHMM } from "../lib/shopRules.js";
+import { saveUpload, UploadError } from "../lib/uploads.js";
+
+/**
+ * Owner dashboard API. MVP: one shop per server (DEFAULT_SHOP_SLUG), protected by ADMIN_TOKEN.
+ * Next step for multi-shop SaaS: owner logins (e.g. WhatsApp OTP) and a shopId per user.
+ */
+export const adminRouter = Router();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
+
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  // The live-updates stream uses EventSource, which cannot send headers, so it passes ?token=.
+  const raw = req.header("x-admin-token") ?? (req.path === "/events" ? req.query.token : "") ?? "";
+  const given = Buffer.from(String(raw));
+  const expected = Buffer.from(config.adminToken);
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    return res.status(401).json({ error: "Wrong admin token" });
+  }
+  next();
+}
+adminRouter.use(requireAdmin);
+
+async function currentShop() {
+  const shop = await repo.getShopBySlug(config.defaultShopSlug);
+  if (!shop) throw new Error(`Shop "${config.defaultShopSlug}" not found – run npm run setup`);
+  return shop;
+}
+
+// ---------- shop settings ----------
+adminRouter.get("/shop", async (_req, res) => res.json(await currentShop()));
+
+const ShopPatch = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  ownerPhone: z
+    .string()
+    .transform((s) => s.replace(/\D/g, ""))
+    .optional(),
+  currency: z.string().trim().length(3).toUpperCase().optional(),
+  upiId: z.string().trim().max(80).nullable().optional(),
+  isOpen: z.boolean().optional(),
+  openTime: z.union([z.string().regex(HHMM, "Use HH:MM, e.g. 09:30"), z.literal("")]).nullable().optional()
+    .transform((v) => v || null),
+  closeTime: z.union([z.string().regex(HHMM, "Use HH:MM, e.g. 22:00"), z.literal("")]).nullable().optional()
+    .transform((v) => v || null),
+  timezone: z
+    .string()
+    .trim()
+    .refine((tz) => {
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: tz });
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Unknown time zone")
+    .optional(),
+  pickupEnabled: z.boolean().optional(),
+  deliveryEnabled: z.boolean().optional(),
+  deliveryFee: z.number().min(0).max(100000).optional(),
+  freeDeliveryAbove: z.number().min(0).max(1000000).nullable().optional(),
+  minOrder: z.number().min(0).max(1000000).optional(),
+});
+adminRouter.patch("/shop", async (req, res) => {
+  const shop = await currentShop();
+  const patch = ShopPatch.parse(req.body);
+  // keep keys that were not sent untouched (transform turns undefined hours into null)
+  for (const k of ["openTime", "closeTime"] as const) if (!(k in req.body)) delete (patch as any)[k];
+  const next = { ...shop, ...patch };
+  if (next.pickupEnabled === false && next.deliveryEnabled === false) {
+    return res.status(400).json({ error: "Turn on pickup or delivery (or both)" });
+  }
+  if (Boolean(next.openTime) !== Boolean(next.closeTime)) {
+    return res.status(400).json({ error: "Set both opening and closing time, or leave both empty" });
+  }
+  res.json(await repo.updateShop(shop.id, patch));
+});
+
+// ---------- photo upload ----------
+/** Upload an item photo; returns { url } to put in the item's photoUrl. */
+adminRouter.post("/uploads", upload.single("photo"), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "Attach a photo in the 'photo' field" });
+  try {
+    res.status(201).json({ url: await saveUpload(req.file.buffer) });
+  } catch (e) {
+    if (e instanceof UploadError) return res.status(400).json({ error: e.message });
+    throw e;
+  }
+});
+
+// ---------- items ----------
+adminRouter.get("/items", async (_req, res) => {
+  const shop = await currentShop();
+  const menu = await repo.getMenu(shop.id);
+  res.json(menu.items.map((i) => ({ ...i, category: i.category?.name ?? null })));
+});
+
+const ItemBody = z.object({
+  name: z.string().trim().min(1, "Item name is required").max(120),
+  category: z.string().trim().max(60).nullable().optional(),
+  description: z.string().trim().max(300).nullable().optional(),
+  price: z.number().nonnegative().default(0),
+  // a full https URL, or a photo uploaded to this server (/uploads/...)
+  photoUrl: z
+    .union([z.string().url().max(500), z.string().regex(/^\/uploads\/[a-f0-9]{24}\.(jpg|png|webp)$/), z.literal("")])
+    .nullable()
+    .optional(),
+  isAvailable: z.boolean().default(true),
+  variants: z.array(z.object({ name: z.string().trim().min(1).max(40), price: z.number().nonnegative() })).default([]),
+});
+
+adminRouter.post("/items", async (req, res) => {
+  const shop = await currentShop();
+  res.status(201).json(await repo.createItem(shop.id, ItemBody.parse(req.body)));
+});
+
+adminRouter.put("/items/:id", async (req, res) => {
+  const shop = await currentShop();
+  const item = await repo.updateItem(shop.id, Number(req.params.id), ItemBody.parse(req.body));
+  if (!item) return res.status(404).json({ error: "Item not found" });
+  res.json(item);
+});
+
+adminRouter.patch("/items/:id/availability", async (req, res) => {
+  const shop = await currentShop();
+  const { isAvailable } = z.object({ isAvailable: z.boolean() }).parse(req.body);
+  const item = await repo.setItemFields(shop.id, Number(req.params.id), { isAvailable });
+  if (!item) return res.status(404).json({ error: "Item not found" });
+  res.json(item);
+});
+
+adminRouter.delete("/items/:id", async (req, res) => {
+  const shop = await currentShop();
+  if (!(await repo.deleteItem(shop.id, Number(req.params.id)))) return res.status(404).json({ error: "Item not found" });
+  res.json({ ok: true });
+});
+
+// ---------- AI menu import ----------
+/** Step 1: upload a menu photo -> AI draft (nothing is saved yet). */
+adminRouter.post("/menu-import", upload.single("photo"), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "Attach a menu photo in the 'photo' field" });
+  if (!/^image\/(jpeg|png|webp|heic|heif)$/.test(req.file.mimetype)) {
+    return res.status(400).json({ error: "Upload a JPG, PNG, WEBP or HEIC image" });
+  }
+  try {
+    res.json({ items: await readMenuPhoto(req.file.buffer, req.file.mimetype) });
+  } catch (e: any) {
+    res.status(502).json({ error: e.message ?? "Could not read the menu" });
+  }
+});
+
+/** Step 2: the owner reviewed / edited the draft -> save it. */
+adminRouter.post("/menu-import/commit", async (req, res) => {
+  const shop = await currentShop();
+  const { items } = z.object({ items: z.array(DraftItem).min(1).max(500) }).parse(req.body);
+  for (const it of items) await repo.createItem(shop.id, { ...it, variants: it.variants ?? [] });
+  res.status(201).json({ created: items.length });
+});
+
+// ---------- orders ----------
+adminRouter.get("/orders", async (req, res) => {
+  const shop = await currentShop();
+  const status = typeof req.query.status === "string" ? req.query.status : undefined;
+  res.json(await repo.listOrders(shop.id, status));
+});
+
+const OrderPatch = z.object({
+  status: z.enum(["new", "accepted", "ready", "completed", "cancelled"]).optional(),
+  paymentStatus: z.enum(["unpaid", "paid"]).optional(),
+});
+
+adminRouter.patch("/orders/:id", async (req, res) => {
+  const shop = await currentShop();
+  const body = OrderPatch.parse(req.body);
+  const existing = await repo.getOrder(shop.id, Number(req.params.id));
+  if (!existing) return res.status(404).json({ error: "Order not found" });
+  const order = await repo.updateOrder(existing.id, body);
+  if (body.status && body.status !== existing.status) {
+    notifyCustomerStatus(shop, order).catch((e) => console.error(e));
+  }
+  events.emitOrder(shop.id, { type: "order.updated", orderId: order.id, code: order.code });
+  res.json(order);
+});
+
+// ---------- live updates (Server-Sent Events) ----------
+adminRouter.get("/events", async (req, res) => {
+  const shop = await currentShop();
+  res.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+  res.flushHeaders();
+  res.write(": connected\n\n");
+  const unsubscribe = events.subscribe(shop.id, (e) => res.write(`event: order\ndata: ${JSON.stringify(e)}\n\n`));
+  const ping = setInterval(() => res.write(": ping\n\n"), 25_000); // keeps proxies from closing the stream
+  req.on("close", () => {
+    clearInterval(ping);
+    unsubscribe();
+  });
+});

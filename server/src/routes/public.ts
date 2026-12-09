@@ -1,0 +1,146 @@
+import { Router } from "express";
+import { z } from "zod";
+import * as repo from "../repo.js";
+import { priceCart, PricingError, orderCode } from "../lib/pricing.js";
+import { upiLink } from "../lib/upi.js";
+import { applyShopRules, closedMessage, openNow, RuleError } from "../lib/shopRules.js";
+import { events } from "../lib/events.js";
+import { notifyCustomerConfirmation, notifyOwnerNewOrder } from "../lib/notify.js";
+
+export const publicRouter = Router();
+
+/** Menu for the web store. */
+publicRouter.get("/shops/:slug/menu", async (req, res) => {
+  const shop = await repo.getShopBySlug(req.params.slug);
+  if (!shop) return res.status(404).json({ error: "Shop not found" });
+  const menu = await repo.getMenu(shop.id);
+  res.json({
+    shop: {
+      name: shop.name,
+      slug: shop.slug,
+      currency: shop.currency,
+      isOpen: openNow(shop),
+      closedMessage: openNow(shop) ? null : closedMessage(shop),
+      openTime: shop.openTime,
+      closeTime: shop.closeTime,
+      pickupEnabled: shop.pickupEnabled,
+      deliveryEnabled: shop.deliveryEnabled,
+      deliveryFee: shop.deliveryFee,
+      freeDeliveryAbove: shop.freeDeliveryAbove,
+      minOrder: shop.minOrder,
+    },
+    categories: menu.categories.map((c) => ({ id: c.id, name: c.name })),
+    items: menu.items.map((i) => ({
+      id: i.id,
+      categoryId: i.categoryId,
+      name: i.name,
+      description: i.description,
+      price: i.price,
+      photoUrl: i.photoUrl,
+      isAvailable: i.isAvailable,
+      variants: i.variants.map((v) => ({ id: v.id, name: v.name, price: v.price })),
+    })),
+  });
+});
+
+const phone = z
+  .string()
+  .transform((s) => s.replace(/\D/g, ""))
+  .refine((s) => s.length >= 10 && s.length <= 15, "Enter a valid phone number");
+
+const OrderBody = z.object({
+  customerName: z.string().trim().min(1, "Enter your name").max(80),
+  customerPhone: phone,
+  fulfilment: z.enum(["pickup", "delivery"]).default("pickup"),
+  address: z.string().trim().max(300).optional().nullable(),
+  note: z.string().trim().max(300).optional().nullable(),
+  items: z
+    .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int() }))
+    .min(1, "Cart is empty")
+    .max(50),
+});
+
+/** Place an order from the web store. */
+publicRouter.post("/shops/:slug/orders", async (req, res) => {
+  const shop = await repo.getShopBySlug(req.params.slug);
+  if (!shop) return res.status(404).json({ error: "Shop not found" });
+  if (!openNow(shop)) return res.status(409).json({ error: closedMessage(shop) });
+
+  const parsed = OrderBody.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid order" });
+  const body = parsed.data;
+  if (body.fulfilment === "delivery" && !body.address) return res.status(400).json({ error: "Address is required for delivery" });
+
+  // Indian numbers typed without country code: assume +91 for INR shops.
+  let customerPhone = body.customerPhone;
+  if (customerPhone.length === 10 && shop.currency === "INR") customerPhone = `91${customerPhone}`;
+
+  const catalog = await repo.itemsByIds(shop.id, body.items.map((i) => i.itemId));
+  let priced;
+  try {
+    priced = priceCart(body.items, catalog);
+  } catch (e) {
+    if (e instanceof PricingError) return res.status(400).json({ error: e.message });
+    throw e;
+  }
+
+  let money;
+  try {
+    money = applyShopRules(shop, body.fulfilment, priced.total);
+  } catch (e) {
+    if (e instanceof RuleError) return res.status(400).json({ error: e.message });
+    throw e;
+  }
+
+  let code = orderCode();
+  while (await repo.codeExists(code)) code = orderCode();
+
+  const order = await repo.createOrder(
+    {
+      shopId: shop.id,
+      code,
+      customerName: body.customerName,
+      customerPhone,
+      fulfilment: body.fulfilment,
+      address: body.fulfilment === "delivery" ? body.address : null,
+      note: body.note || null,
+      subtotal: money.subtotal,
+      deliveryFee: money.deliveryFee,
+      total: money.total,
+    },
+    priced.lines,
+  );
+
+  // Notifications must never break order placement.
+  Promise.allSettled([notifyOwnerNewOrder(shop, order), notifyCustomerConfirmation(shop, order)]);
+  events.emitOrder(shop.id, { type: "order.created", orderId: order.id, code: order.code });
+
+  res.status(201).json(publicOrder(order, shop));
+});
+
+/** Order tracking page. */
+publicRouter.get("/orders/:code", async (req, res) => {
+  const order = await repo.getOrderByCode(req.params.code.toUpperCase());
+  if (!order) return res.status(404).json({ error: "Order not found" });
+  res.json(publicOrder(order, order.shop));
+});
+
+function publicOrder(order: repo.OrderWithItems, shop: { name: string; currency: string; upiId: string | null }) {
+  return {
+    code: order.code,
+    status: order.status,
+    paymentStatus: order.paymentStatus,
+    subtotal: order.subtotal,
+    deliveryFee: order.deliveryFee,
+    total: order.total,
+    fulfilment: order.fulfilment,
+    createdAt: order.createdAt,
+    currency: shop.currency,
+    shopName: shop.name,
+    items: order.items.map((i) => ({ name: i.name, qty: i.qty, unitPrice: i.unitPrice })),
+    upiLink:
+      shop.upiId && shop.currency === "INR"
+        ? upiLink({ upiId: shop.upiId, payeeName: shop.name, amount: order.total, note: `Order ${order.code}` })
+        : null,
+  };
+}

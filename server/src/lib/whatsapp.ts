@@ -1,0 +1,86 @@
+import { config, whatsappEnabled } from "../config.js";
+
+/**
+ * Minimal WhatsApp Cloud API client (official Meta API).
+ * If WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID are not set, messages are only
+ * printed to the console ("dry run") so you can develop without WhatsApp.
+ */
+type Payload = Record<string, unknown>;
+
+export const sentLog: { to: string; payload: Payload }[] = []; // handy for tests / debugging
+
+async function send(to: string, payload: Payload): Promise<void> {
+  const body = { messaging_product: "whatsapp", recipient_type: "individual", to, ...payload };
+  sentLog.push({ to, payload });
+  if (sentLog.length > 200) sentLog.shift();
+
+  if (!whatsappEnabled()) {
+    console.log(`[whatsapp dry-run] -> ${to}:`, JSON.stringify(payload));
+    return;
+  }
+  const url = `https://graph.facebook.com/${config.whatsapp.graphVersion}/${config.whatsapp.phoneNumberId}/messages`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${config.whatsapp.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    // Common causes: expired temporary token, recipient not added as a test number,
+    // or the 24-hour customer service window has closed (needs a template message).
+    console.error(`[whatsapp] send failed ${res.status}:`, await res.text());
+  }
+}
+
+export const wa = {
+  text: (to: string, text: string) => send(to, { type: "text", text: { preview_url: true, body: text } }),
+
+  /** Up to 3 quick-reply buttons (WhatsApp limit). Titles max 20 characters. */
+  buttons: (to: string, text: string, buttons: { id: string; title: string }[]) =>
+    send(to, {
+      type: "interactive",
+      interactive: {
+        type: "button",
+        body: { text },
+        action: {
+          buttons: buttons.slice(0, 3).map((b) => ({ type: "reply", reply: { id: b.id, title: b.title.slice(0, 20) } })),
+        },
+      },
+    }),
+
+  /** A message with a single "open link" button, used for the web store. */
+  link: (to: string, text: string, buttonText: string, url: string) =>
+    send(to, {
+      type: "interactive",
+      interactive: {
+        type: "cta_url",
+        body: { text },
+        action: { name: "cta_url", parameters: { display_text: buttonText.slice(0, 20), url } },
+      },
+    }),
+};
+
+/** Pulls the useful parts out of a WhatsApp webhook payload. */
+export interface IncomingMessage {
+  from: string;
+  name?: string;
+  text?: string; // typed text
+  buttonId?: string; // id of a tapped quick-reply button
+}
+
+export function extractMessages(body: any): IncomingMessage[] {
+  const out: IncomingMessage[] = [];
+  for (const entry of body?.entry ?? []) {
+    for (const change of entry?.changes ?? []) {
+      const value = change?.value;
+      const contacts = value?.contacts ?? [];
+      for (const m of value?.messages ?? []) {
+        const name = contacts.find((c: any) => c.wa_id === m.from)?.profile?.name;
+        if (m.type === "text") out.push({ from: m.from, name, text: m.text?.body ?? "" });
+        else if (m.type === "interactive")
+          out.push({ from: m.from, name, buttonId: m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id });
+        else if (m.type === "button") out.push({ from: m.from, name, text: m.button?.text ?? "" });
+      }
+    }
+  }
+  return out;
+}
