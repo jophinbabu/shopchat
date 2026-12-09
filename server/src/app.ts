@@ -8,6 +8,9 @@ import { publicRouter } from "./routes/public.js";
 import { adminRouter } from "./routes/admin.js";
 import { webhookRouter } from "./routes/webhook.js";
 import { getUpload } from "./lib/uploads.js";
+import { privacyHtml } from "./privacy.js";
+import { config } from "./config.js";
+import * as repo from "./repo.js";
 
 export function createApp() {
   const app = express();
@@ -18,6 +21,13 @@ export function createApp() {
   app.use("/api", publicRouter);
   app.use("/api/admin", adminRouter);
   app.use("/webhook/whatsapp", webhookRouter);
+  app.get(["/privacy", "/privacy-policy"], async (_req, res) => {
+    const shop = await repo.getShopBySlug(config.defaultShopSlug).catch(() => null);
+    res.type("html").send(privacyHtml(shop?.name ?? "the shop"));
+  });
+  // Meta asks for a "data deletion instructions" URL too; the privacy page covers it.
+  app.get("/data-deletion", (_req, res) => res.redirect("/privacy"));
+
   app.get("/uploads/:name", async (req, res) => {
     const photo = await getUpload(req.params.name);
     if (!photo) return res.status(404).end();
@@ -29,7 +39,7 @@ export function createApp() {
   const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
   if (fs.existsSync(webDist)) {
     app.use(express.static(webDist));
-    app.get(/^\/(?!api|webhook|uploads).*/, (_req, res) => res.sendFile(path.join(webDist, "index.html")));
+    app.get(/^\/(?!api|webhook|uploads|privacy|data-deletion).*/, (_req, res) => res.sendFile(path.join(webDist, "index.html")));
   }
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
