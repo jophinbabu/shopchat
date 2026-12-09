@@ -12,6 +12,11 @@ export interface ShopRules {
   deliveryFee: number;
   freeDeliveryAbove: number | null;
   minOrder: number;
+  // distance-based delivery (optional)
+  lat?: number | null;
+  lng?: number | null;
+  deliveryRadiusKm?: number | null;
+  feePerKm?: number;
 }
 
 const toMinutes = (hhmm: string) => {
@@ -45,22 +50,38 @@ export function closedMessage(shop: Pick<ShopRules, "isOpen" | "openTime">): str
   return `The shop is closed right now. Opens at ${shop.openTime}`;
 }
 
-export function deliveryFeeFor(shop: Pick<ShopRules, "deliveryFee" | "freeDeliveryAbove">, fulfilment: string, subtotal: number) {
+export function deliveryFeeFor(
+  shop: Pick<ShopRules, "deliveryFee" | "freeDeliveryAbove" | "feePerKm">,
+  fulfilment: string,
+  subtotal: number,
+  distanceKm?: number | null,
+) {
   if (fulfilment !== "delivery") return 0;
   if (shop.freeDeliveryAbove != null && shop.freeDeliveryAbove > 0 && subtotal >= shop.freeDeliveryAbove) return 0;
-  return Math.max(0, shop.deliveryFee || 0);
+  const perKm = shop.feePerKm && distanceKm ? Math.ceil(shop.feePerKm * distanceKm) : 0; // whole rupees/dirhams
+  return Math.max(0, (shop.deliveryFee || 0) + perKm);
 }
+
+/** Does this shop need the customer's location for delivery orders? */
+export const needsLocation = (shop: Pick<ShopRules, "lat" | "lng" | "deliveryRadiusKm" | "feePerKm">) =>
+  shop.lat != null && shop.lng != null && (Boolean(shop.deliveryRadiusKm) || Boolean(shop.feePerKm));
 
 export class RuleError extends Error {}
 
 /** Checks fulfilment and minimum order, then returns the fee and total. */
-export function applyShopRules(shop: ShopRules, fulfilment: string, subtotal: number) {
+export function applyShopRules(shop: ShopRules, fulfilment: string, subtotal: number, distanceKm: number | null = null) {
   if (fulfilment === "delivery" && !shop.deliveryEnabled) throw new RuleError("This shop does not deliver. Choose pickup.");
   if (fulfilment === "pickup" && !shop.pickupEnabled) throw new RuleError("This shop does not offer pickup. Choose delivery.");
   if (shop.minOrder > 0 && subtotal < shop.minOrder) {
     throw new RuleError(`Minimum order is ${shop.minOrder}. Add ${Math.round((shop.minOrder - subtotal) * 100) / 100} more.`);
   }
-  const deliveryFee = deliveryFeeFor(shop, fulfilment, subtotal);
+  if (fulfilment === "delivery" && needsLocation(shop)) {
+    if (distanceKm == null) throw new RuleError("Please share your delivery location (tap “Use my current location” or pick it on the map).");
+    if (shop.deliveryRadiusKm && distanceKm > shop.deliveryRadiusKm) {
+      throw new RuleError(`Sorry, we deliver only within ${shop.deliveryRadiusKm} km. Your location is about ${distanceKm} km away. You can choose pickup instead.`);
+    }
+  }
+  const deliveryFee = deliveryFeeFor(shop, fulfilment, subtotal, distanceKm);
   return { subtotal, deliveryFee, total: Math.round((subtotal + deliveryFee) * 100) / 100 };
 }
 

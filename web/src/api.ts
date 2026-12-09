@@ -19,9 +19,14 @@ export interface ShopRules {
   deliveryFee: number;
   freeDeliveryAbove: number | null;
   minOrder: number;
+  lat: number | null;
+  lng: number | null;
+  deliveryRadiusKm: number | null;
+  feePerKm: number;
+  prepMinutes: number;
 }
 export interface Branding { logoUrl: string | null; themeColor: string; tagline: string | null }
-export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null }
+export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null; needsLocation: boolean }
 export interface Menu {
   shop: ShopPublic;
   categories: { id: number; name: string }[];
@@ -41,7 +46,13 @@ export interface PublicOrder {
   items: { itemId: number | null; name: string; qty: number; unitPrice: number }[];
   upiLink: string | null;
   shopSlug: string | null;
+  shopPhone: string;
+  distanceKm: number | null;
+  hasLocation: boolean;
+  eta: { at: string; minutes: number } | null;
+  rider: { name: string; phone: string; vehicleType: string; vehicleNumber: string | null } | null;
 }
+export interface Rider { id: number; name: string; phone: string; vehicleType: string; vehicleNumber: string | null; isActive: boolean }
 export interface AdminItem extends Omit<MenuItem, "variants"> { category: string | null; variants: Variant[] }
 export interface AdminOrder {
   id: number;
@@ -57,6 +68,11 @@ export interface AdminOrder {
   deliveryFee: number;
   total: number;
   createdAt: string;
+  lat: number | null;
+  lng: number | null;
+  distanceKm: number | null;
+  outForDeliveryAt: string | null;
+  rider: Rider | null;
   items: { id: number; name: string; qty: number; unitPrice: number }[];
 }
 export interface Shop extends ShopRules, Branding {
@@ -136,7 +152,10 @@ export const admin = (token: string) => ({
   },
   templates: () => request<TemplateStatus[]>("/api/admin/whatsapp/templates", {}, token),
   createTemplates: () => request<TemplateStatus[]>("/api/admin/whatsapp/templates", { method: "POST", body: "{}" }, token),
-  updateOrder: (id: number, body: { status?: string; paymentStatus?: string }) =>
+  riders: () => request<Rider[]>("/api/admin/riders", {}, token),
+  saveRider: (r: Omit<Rider, "id"> & { id?: number }) =>
+    request<Rider>(r.id ? `/api/admin/riders/${r.id}` : "/api/admin/riders", { method: r.id ? "PUT" : "POST", body: JSON.stringify(r) }, token),
+  updateOrder: (id: number, body: { status?: string; paymentStatus?: string; riderId?: number | null }) =>
     request<AdminOrder>(`/api/admin/orders/${id}`, { method: "PATCH", body: JSON.stringify(body) }, token),
 });
 
@@ -144,8 +163,9 @@ export const money = (n: number, currency: string) =>
   currency === "INR" ? `₹${Number.isInteger(n) ? n : n.toFixed(2)}` : `${currency} ${n.toFixed(2)}`;
 
 /** Same delivery-fee rule as the server (the server's number is final). */
-export function deliveryFeeFor(shop: ShopRules, fulfilment: string, subtotal: number) {
+export function deliveryFeeFor(shop: ShopRules, fulfilment: string, subtotal: number, distanceKm?: number | null) {
   if (fulfilment !== "delivery") return 0;
   if (shop.freeDeliveryAbove && subtotal >= shop.freeDeliveryAbove) return 0;
-  return shop.deliveryFee || 0;
+  const perKm = shop.feePerKm && distanceKm ? Math.ceil(shop.feePerKm * distanceKm) : 0;
+  return (shop.deliveryFee || 0) + perKm;
 }

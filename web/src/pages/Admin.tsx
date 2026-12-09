@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { admin, auth, money, type AdminItem, type AdminOrder, type DraftItem, type Shop } from "../api";
-import { Categories, Customers, Login, Poster, Today, WhatsAppTemplates, printSlip } from "./AdminExtras";
+import { Categories, Customers, Delivery, Login, Poster, RiderPicker, Today, WhatsAppTemplates, printSlip } from "./AdminExtras";
+import MapPicker from "../components/MapPicker";
+import { VEHICLE_ICON, directionsUrl } from "../geo";
+import type { Rider } from "../api";
 
 const TOKEN_KEY = "shopchat_admin_token";
-type Tab = "orders" | "today" | "items" | "categories" | "customers" | "poster" | "import" | "settings";
+type Tab = "orders" | "delivery" | "today" | "items" | "categories" | "customers" | "poster" | "import" | "settings";
 
 export default function Admin() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
@@ -43,9 +46,9 @@ export default function Admin() {
       </header>
       <div className="page wide">
         <div className="tabs no-print" style={{ top: 64 }}>
-          {(["orders", "today", "items", "categories", "customers", "poster", "import", "settings"] as Tab[]).map((t) => (
+          {(["orders", "delivery", "today", "items", "categories", "customers", "poster", "import", "settings"] as Tab[]).map((t) => (
             <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-              {{ orders: `🧾 Orders${unseen ? ` (${unseen} new)` : ""}`, today: "📊 Today", items: "📦 Items", categories: "🗂️ Categories", customers: "👥 Customers", poster: "🔳 QR poster", import: "📷 Import menu (AI)", settings: "⚙️ Settings" }[t]}
+              {{ orders: `🧾 Orders${unseen ? ` (${unseen} new)` : ""}`, delivery: "🛵 Delivery", today: "📊 Today", items: "📦 Items", categories: "🗂️ Categories", customers: "👥 Customers", poster: "🔳 QR poster", import: "📷 Import menu (AI)", settings: "⚙️ Settings" }[t]}
             </button>
           ))}
         </div>
@@ -53,6 +56,7 @@ export default function Admin() {
         <div style={{ display: tab === "orders" ? "block" : "none" }}>
           <Orders client={client} token={token} shop={shop} onNewOrder={onNewOrder} />
         </div>
+        {tab === "delivery" && <Delivery client={client} />}
         {tab === "today" && <Today client={client} currency={shop.currency} />}
         {tab === "items" && <Items client={client} currency={shop.currency} />}
         {tab === "categories" && <Categories client={client} />}
@@ -73,10 +77,15 @@ const NEXT: Record<string, { status: string; label: string }[]> = {
   new: [{ status: "accepted", label: "Accept" }, { status: "cancelled", label: "Reject" }],
   accepted: [{ status: "ready", label: "Mark ready" }, { status: "cancelled", label: "Cancel" }],
   ready: [{ status: "completed", label: "Complete" }],
+  out_for_delivery: [{ status: "completed", label: "✅ Delivered" }],
   completed: [],
   cancelled: [],
 };
-const STATUS_BADGE: Record<string, string> = { new: "blue", accepted: "amber", ready: "green", completed: "", cancelled: "red" };
+/** Delivery orders go ready -> out for delivery -> delivered. */
+const nextActions = (o: AdminOrder) =>
+  o.fulfilment === "delivery" && o.status === "ready" ? [{ status: "out_for_delivery", label: "🛵 Out for delivery" }] : NEXT[o.status] ?? [];
+const STATUS_BADGE: Record<string, string> = { new: "blue", accepted: "amber", ready: "green", out_for_delivery: "purple", completed: "", cancelled: "red" };
+const OPEN = ["new", "accepted", "ready", "out_for_delivery"];
 
 // ---- new-order alert helpers ----
 let audioCtx: AudioContext | null = null;
@@ -154,7 +163,12 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
     setAlertsOn(true);
   }
 
-  async function update(id: number, body: { status?: string; paymentStatus?: string }) {
+  const [riders, setRiders] = useState<Rider[]>([]);
+  const [dispatching, setDispatching] = useState<AdminOrder | null>(null);
+  useEffect(() => { client.riders().then(setRiders).catch(() => {}); }, [client]);
+  const shopPoint = shop.lat != null && shop.lng != null ? { lat: shop.lat, lng: shop.lng } : null;
+
+  async function update(id: number, body: { status?: string; paymentStatus?: string; riderId?: number | null }) {
     try {
       const updated = await client.updateOrder(id, body);
       setOrders((list) => list.map((o) => (o.id === id ? updated : o)));
@@ -163,7 +177,7 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
     }
   }
 
-  const shown = orders.filter((o) => filter === "all" || ["new", "accepted", "ready"].includes(o.status));
+  const shown = orders.filter((o) => filter === "all" || OPEN.includes(o.status));
   const today = orders.filter((o) => new Date(o.createdAt).toDateString() === new Date().toDateString() && o.status !== "cancelled");
 
   return (
@@ -189,21 +203,34 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
           <div key={o.id} className="card order-card" style={o.status === "new" ? { borderColor: "var(--brand)", borderWidth: 2 } : {}}>
             <div className="row">
               <h3>#{o.code}</h3>
-              <div style={{ textAlign: "right" }}><span className={`badge ${STATUS_BADGE[o.status]}`}>{o.status}</span></div>
+              <div style={{ textAlign: "right" }}><span className={`badge ${STATUS_BADGE[o.status]}`}>{o.status === "out_for_delivery" ? "on the way" : o.status}</span></div>
             </div>
             <div className="muted" style={{ fontSize: ".85rem" }}>
               {o.customerName} · <a href={`https://wa.me/${o.customerPhone}`} target="_blank">+{o.customerPhone}</a> · {new Date(o.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
             </div>
             <ul>{o.items.map((i) => <li key={i.id}>{i.qty} × {i.name}</li>)}</ul>
             <div><strong>{money(o.total, currency)}</strong>{o.deliveryFee > 0 ? <span className="muted"> (incl. {money(o.deliveryFee, currency)} delivery)</span> : null} · {o.fulfilment === "delivery" ? `🛵 ${o.address}` : "🏪 Pickup"}</div>
+            {o.fulfilment === "delivery" && (
+              <div className="muted" style={{ fontSize: ".85rem", marginTop: 4 }}>
+                {o.lat != null && o.lng != null ? (
+                  <>📍 {o.distanceKm != null ? `${o.distanceKm} km away · ` : ""}<a href={directionsUrl({ lat: o.lat, lng: o.lng }, shopPoint)} target="_blank" rel="noreferrer">Directions in Google Maps</a></>
+                ) : "📍 No map location – ask the customer to send their location on WhatsApp"}
+                {o.rider && <> · {VEHICLE_ICON[o.rider.vehicleType] ?? "🛵"} {o.rider.name}{o.rider.vehicleNumber ? ` (${o.rider.vehicleNumber})` : ""}</>}
+              </div>
+            )}
             {o.note && <div className="notice" style={{ margin: "8px 0 0" }}>📝 {o.note}</div>}
             <div className="toolbar" style={{ marginBottom: 0 }}>
-              {NEXT[o.status].map((n) => (
-                <button key={n.status} className={`btn small ${n.status === "cancelled" ? "danger" : ""}`} onClick={() => update(o.id, { status: n.status })}>
+              {nextActions(o).map((n) => (
+                <button key={n.status} className={`btn small ${n.status === "cancelled" ? "danger" : ""}`}
+                  onClick={() => {
+                    if (n.status !== "out_for_delivery") return update(o.id, { status: n.status });
+                    client.riders().then(setRiders).catch(() => {}); // pick up staff added since the page loaded
+                    setDispatching(o);
+                  }}>
                   {n.label}
                 </button>
               ))}
-              <button className="btn small light" onClick={() => printSlip(o, shop)} title="Print order slip">🖨️ Print</button>
+              <button className="btn small light" onClick={() => printSlip(o, shop, shopPoint)} title="Print order slip">🖨️ Print</button>
               <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
                 {o.paymentStatus === "paid" ? "✅ Paid" : "Mark paid"}
               </button>
@@ -211,6 +238,10 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
           </div>
         ))}
       </div>
+      {dispatching && (
+        <RiderPicker riders={riders.filter((r) => r.isActive)} order={dispatching} onClose={() => setDispatching(null)}
+          onPick={async (riderId) => { const o = dispatching; setDispatching(null); await update(o.id, { status: "out_for_delivery", riderId }); }} />
+      )}
     </>
   );
 }
@@ -473,6 +504,8 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
     deliveryFee: String(shop.deliveryFee ?? 0), freeDeliveryAbove: shop.freeDeliveryAbove == null ? "" : String(shop.freeDeliveryAbove),
     minOrder: String(shop.minOrder ?? 0),
     logoUrl: shop.logoUrl ?? "", themeColor: shop.themeColor ?? "#075e54", tagline: shop.tagline ?? "", dailySummary: shop.dailySummary,
+    lat: shop.lat, lng: shop.lng, deliveryRadiusKm: shop.deliveryRadiusKm == null ? "" : String(shop.deliveryRadiusKm),
+    feePerKm: String(shop.feePerKm ?? 0), prepMinutes: String(shop.prepMinutes ?? 15),
   });
   const [uploading, setUploading] = useState(false);
   const [msg, setMsg] = useState("");
@@ -487,6 +520,10 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         deliveryFee: Number(f.deliveryFee || 0),
         freeDeliveryAbove: f.freeDeliveryAbove === "" ? null : Number(f.freeDeliveryAbove),
         minOrder: Number(f.minOrder || 0),
+        lat: f.lat, lng: f.lng,
+        deliveryRadiusKm: f.deliveryRadiusKm === "" ? null : Number(f.deliveryRadiusKm),
+        feePerKm: Number(f.feePerKm || 0),
+        prepMinutes: Math.max(1, Math.round(Number(f.prepMinutes || 15))),
         logoUrl: f.logoUrl || null,
         tagline: f.tagline || null,
       }));
@@ -535,6 +572,18 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         <div><label>Free delivery above (optional)</label><input type="number" min="0" value={f.freeDeliveryAbove} disabled={!f.deliveryEnabled} placeholder="e.g. 500" onChange={(e) => set({ freeDeliveryAbove: e.target.value })} /></div>
         <div><label>Minimum order</label><input type="number" min="0" value={f.minOrder} onChange={(e) => set({ minOrder: e.target.value })} placeholder="0 = none" /></div>
       </div>
+      <div className="row">
+        <div><label>Extra fee per km</label><input type="number" min="0" step="0.5" value={f.feePerKm} disabled={!f.deliveryEnabled} onChange={(e) => set({ feePerKm: e.target.value })} placeholder="0 = flat fee" /></div>
+        <div><label>Deliver up to (km)</label><input type="number" min="0.5" step="0.5" value={f.deliveryRadiusKm} disabled={!f.deliveryEnabled} onChange={(e) => set({ deliveryRadiusKm: e.target.value })} placeholder="empty = no limit" /></div>
+        <div><label>Prep time (minutes)</label><input type="number" min="1" value={f.prepMinutes} onChange={(e) => set({ prepMinutes: e.target.value })} /></div>
+      </div>
+      <label>Shop location (for distance, delivery area and directions)</label>
+      <MapPicker value={f.lat != null && f.lng != null ? { lat: f.lat, lng: f.lng } : null} onChange={(p) => set({ lat: p.lat, lng: p.lng })}
+        radiusKm={f.deliveryRadiusKm === "" ? null : Number(f.deliveryRadiusKm)} locateLabel="📍 Use this device's location (stand in the shop)" height={260} />
+      {(Number(f.feePerKm) > 0 || f.deliveryRadiusKm !== "") && f.lat == null && <div className="notice">Set the shop location on the map, otherwise distance rules can't work.</div>}
+      <p className="muted" style={{ fontSize: ".8rem", margin: "4px 0 0" }}>
+        Delivery fee = fixed fee + per-km fee × distance. Distance is estimated as straight line × 1.3. Prep time is used for the "arrives in" estimate.
+      </p>
 
       <h3>Store look</h3>
       <label>Tagline (optional)</label>

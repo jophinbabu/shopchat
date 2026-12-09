@@ -4,6 +4,7 @@ import { config } from "../config.js";
 import { extractMessages, logStatuses, mask, wa, type IncomingMessage } from "../lib/whatsapp.js";
 import { HELP_TEXT, matchItem, parseOwnerCommand } from "../lib/commands.js";
 import { money } from "../lib/notify.js";
+import { isValidPoint, roadKm } from "../lib/geo.js";
 
 /**
  * WhatsApp Cloud API webhook.
@@ -23,7 +24,7 @@ webhookRouter.post("/", async (req, res) => {
   res.sendStatus(200); // reply fast; Meta retries if we are slow
   logStatuses(req.body);
   const messages = extractMessages(req.body);
-  for (const m of messages) console.log(`[webhook] message from ${mask(m.from)}: ${m.buttonId ?? (m.text ?? "(non-text)").slice(0, 40)}`);
+  for (const m of messages) console.log(`[webhook] message from ${mask(m.from)}: ${m.location ? "(location)" : m.buttonId ?? (m.text ?? "(non-text)").slice(0, 40)}`);
   for (const msg of messages) {
     handleMessage(msg).catch((e) => console.error("[webhook] error", e));
   }
@@ -39,6 +40,18 @@ export async function handleMessage(msg: IncomingMessage) {
   if (msg.from === shop.ownerPhone && msg.text) {
     const cmd = parseOwnerCommand(msg.text);
     if (cmd) return handleOwnerCommand(shop, cmd);
+  }
+
+  // ----- location shared in the chat: attach it to their open delivery order -----
+  if (msg.location && isValidPoint(msg.location)) {
+    const order = await repo.openDeliveryOrderWithoutLocation(shop.id, msg.from);
+    if (!order) {
+      return wa.link(msg.from, "Thanks for the location 📍 Place your order first, then send your location again and we'll attach it for the delivery.", "Open menu", storeUrl);
+    }
+    const shopPoint = shop.lat != null && shop.lng != null ? { lat: shop.lat, lng: shop.lng } : null;
+    const distanceKm = shopPoint ? roadKm(shopPoint, msg.location) : undefined;
+    await repo.updateOrder(order.id, { lat: msg.location.lat, lng: msg.location.lng, distanceKm });
+    return wa.text(msg.from, `📍 Got it! Location added to order *#${order.code}*${distanceKm ? ` (about ${distanceKm} km from ${shop.name})` : ""}. Thank you!`);
   }
 
   // ----- customers -----

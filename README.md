@@ -113,6 +113,7 @@ Database changes are applied automatically every time the server starts (migrati
 
 | Tab | What it does |
 |---|---|
+| 🛵 Delivery | Delivery staff (name, phone, vehicle and number). "Out for delivery" asks who takes it; the customer sees them with a Call button and the arrival time |
 | 🧾 Orders | Live orders with sound alerts, accept / ready / complete, mark paid, **🖨️ Print** a kitchen slip (58/80 mm thermal printers or A4) |
 | 📊 Today | Sales, orders, average order, top items, orders by hour for any day; **export orders to Excel (CSV)** |
 | 📦 Items / 🗂️ Categories | Add items with photos, out of stock switch, rename and reorder categories and items (↑ ↓) |
@@ -123,6 +124,8 @@ Database changes are applied automatically every time the server starts (migrati
 **Login:** a 6-digit code on the owner's WhatsApp, or the `ADMIN_TOKEN` password as a backup. Sessions last 30 days and end on "Log out".
 
 **WhatsApp 24-hour rule:** normal messages are only allowed within 24 hours of the person's last message to the shop. ShopChat sends a normal message when it can and a Meta-approved template otherwise. Click **Settings → Set up WhatsApp templates** once (needs `WHATSAPP_WABA_ID`), then wait for Meta to approve them.
+
+**Delivery by location:** set the shop location, a delivery radius and a per-km fee in Settings. Customers tap "Use my current location" (or drag the pin) at checkout and see the fee and "arrives in …" before ordering. Customers can also send their location on WhatsApp after ordering. Maps use OpenStreetMap (free, no key); directions open in Google Maps. Distance = straight line × 1.3, so it's an estimate.
 
 **Spam protection:** max 5 orders per phone number and 20 per network every 10 minutes, plus a hidden field that catches bots.
 

@@ -6,6 +6,8 @@ import { upiLink } from "../lib/upi.js";
 import { applyShopRules, closedMessage, openNow, RuleError } from "../lib/shopRules.js";
 import { events } from "../lib/events.js";
 import { hit } from "../lib/rateLimit.js";
+import { estimateArrival, isValidPoint, roadKm, type Vehicle } from "../lib/geo.js";
+import { needsLocation } from "../lib/shopRules.js";
 import { notifyCustomerConfirmation, notifyOwnerNewOrder } from "../lib/notify.js";
 
 export const publicRouter = Router();
@@ -29,6 +31,12 @@ publicRouter.get("/shops/:slug/menu", async (req, res) => {
       deliveryFee: shop.deliveryFee,
       freeDeliveryAbove: shop.freeDeliveryAbove,
       minOrder: shop.minOrder,
+      lat: shop.lat,
+      lng: shop.lng,
+      deliveryRadiusKm: shop.deliveryRadiusKm,
+      feePerKm: shop.feePerKm,
+      prepMinutes: shop.prepMinutes,
+      needsLocation: needsLocation(shop),
       logoUrl: shop.logoUrl,
       themeColor: shop.themeColor,
       tagline: shop.tagline,
@@ -58,6 +66,8 @@ const OrderBody = z.object({
   fulfilment: z.enum(["pickup", "delivery"]).default("pickup"),
   address: z.string().trim().max(300).optional().nullable(),
   note: z.string().trim().max(300).optional().nullable(),
+  lat: z.number().min(-90).max(90).optional().nullable(),
+  lng: z.number().min(-180).max(180).optional().nullable(),
   website: z.string().optional(), // honeypot: hidden field real people leave empty
   items: z
     .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int() }))
@@ -96,9 +106,14 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
     throw e;
   }
 
+  // Distance from the shop (only for delivery, only when both locations are known).
+  const point = body.fulfilment === "delivery" && body.lat != null && body.lng != null ? { lat: body.lat, lng: body.lng } : null;
+  const shopPoint = shop.lat != null && shop.lng != null ? { lat: shop.lat, lng: shop.lng } : null;
+  const distanceKm = point && shopPoint && isValidPoint(point) ? roadKm(shopPoint, point) : null;
+
   let money;
   try {
-    money = applyShopRules(shop, body.fulfilment, priced.total);
+    money = applyShopRules(shop, body.fulfilment, priced.total, distanceKm);
   } catch (e) {
     if (e instanceof RuleError) return res.status(400).json({ error: e.message });
     throw e;
@@ -116,6 +131,9 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
       fulfilment: body.fulfilment,
       address: body.fulfilment === "delivery" ? body.address : null,
       note: body.note || null,
+      lat: point?.lat ?? null,
+      lng: point?.lng ?? null,
+      distanceKm,
       subtotal: money.subtotal,
       deliveryFee: money.deliveryFee,
       total: money.total,
@@ -139,7 +157,12 @@ publicRouter.get("/orders/:code", async (req, res) => {
   res.json(publicOrder(order, order.shop));
 });
 
-function publicOrder(order: repo.OrderWithItems, shop: { name: string; slug: string; currency: string; upiId: string | null }) {
+function publicOrder(
+  order: repo.OrderWithItems,
+  shop: { name: string; slug: string; currency: string; upiId: string | null; prepMinutes: number; ownerPhone: string },
+) {
+  const rider = order.status === "out_for_delivery" && order.rider ? order.rider : null;
+  const eta = estimateArrival(order, shop.prepMinutes, (rider?.vehicleType as Vehicle) ?? "bike");
   return {
     code: order.code,
     status: order.status,
@@ -149,6 +172,11 @@ function publicOrder(order: repo.OrderWithItems, shop: { name: string; slug: str
     total: order.total,
     fulfilment: order.fulfilment,
     createdAt: order.createdAt,
+    distanceKm: order.distanceKm,
+    hasLocation: order.lat != null,
+    eta: eta ? { at: eta.at, minutes: eta.minutes } : null,
+    rider: rider ? { name: rider.name, phone: rider.phone, vehicleType: rider.vehicleType, vehicleNumber: rider.vehicleNumber } : null,
+    shopPhone: shop.ownerPhone,
     currency: shop.currency,
     shopName: shop.name,
     items: order.items.map((i) => ({ itemId: i.itemId, name: i.name, qty: i.qty, unitPrice: i.unitPrice })),

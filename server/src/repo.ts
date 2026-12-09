@@ -1,12 +1,13 @@
 import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { db, schema } from "./db.js";
 
-const { shops, categories, items, itemVariants, orders, orderItems, contacts, sessions, loginCodes } = schema;
+const { shops, categories, items, itemVariants, orders, orderItems, contacts, sessions, loginCodes, riders } = schema;
 
 export type Shop = typeof shops.$inferSelect;
 export type ItemRow = typeof items.$inferSelect;
 export type OrderRow = typeof orders.$inferSelect;
-export type OrderWithItems = OrderRow & { items: (typeof orderItems.$inferSelect)[] };
+export type RiderRow = typeof riders.$inferSelect;
+export type OrderWithItems = OrderRow & { items: (typeof orderItems.$inferSelect)[]; rider?: RiderRow | null };
 
 export interface ItemInput {
   name: string;
@@ -143,15 +144,15 @@ export async function createOrder(
 }
 
 export const getOrderByCode = (code: string) =>
-  db.query.orders.findFirst({ where: eq(orders.code, code), with: { items: true, shop: true } });
+  db.query.orders.findFirst({ where: eq(orders.code, code), with: { items: true, shop: true, rider: true } });
 
 export const getOrder = (shopId: number, id: number) =>
-  db.query.orders.findFirst({ where: and(eq(orders.id, id), eq(orders.shopId, shopId)), with: { items: true } });
+  db.query.orders.findFirst({ where: and(eq(orders.id, id), eq(orders.shopId, shopId)), with: { items: true, rider: true } });
 
 export const listOrders = (shopId: number, status?: string) =>
   db.query.orders.findMany({
     where: status ? and(eq(orders.shopId, shopId), eq(orders.status, status)) : eq(orders.shopId, shopId),
-    with: { items: true },
+    with: { items: true, rider: true },
     orderBy: [desc(orders.createdAt)],
     limit: 100,
   });
@@ -168,17 +169,20 @@ export const openOrdersSince = (shopId: number, since: Date) =>
     where: and(
       eq(orders.shopId, shopId),
       gte(orders.createdAt, since),
-      inArray(orders.status, ["new", "accepted", "ready"]),
+      inArray(orders.status, ["new", "accepted", "ready", "out_for_delivery"]),
     ),
     orderBy: [asc(orders.createdAt)],
   });
 
-export async function updateOrder(id: number, data: { status?: string; paymentStatus?: string }) {
+export async function updateOrder(
+  id: number,
+  data: { status?: string; paymentStatus?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
+) {
   await db
     .update(orders)
     .set({ ...data, updatedAt: new Date() })
     .where(eq(orders.id, id));
-  return db.query.orders.findFirst({ where: eq(orders.id, id), with: { items: true } }) as Promise<OrderWithItems>;
+  return db.query.orders.findFirst({ where: eq(orders.id, id), with: { items: true, rider: true } }) as Promise<OrderWithItems>;
 }
 
 /**
@@ -285,3 +289,31 @@ export async function ordersBetween(shopId: number, from: Date, to: Date) {
     orderBy: [asc(orders.createdAt)],
   });
 }
+
+
+// ---------- riders (delivery staff) ----------
+export const listRiders = (shopId: number) =>
+  db.query.riders.findMany({ where: eq(riders.shopId, shopId), orderBy: [desc(riders.isActive), asc(riders.name)] });
+export const getRider = (shopId: number, id: number) => db.query.riders.findFirst({ where: and(eq(riders.id, id), eq(riders.shopId, shopId)) });
+export async function saveRider(shopId: number, data: { name: string; phone: string; vehicleType: string; vehicleNumber: string | null; isActive: boolean }, id?: number) {
+  if (id) {
+    const rows = await db.update(riders).set(data).where(and(eq(riders.id, id), eq(riders.shopId, shopId))).returning();
+    return rows[0] ?? null;
+  }
+  const [row] = await db.insert(riders).values({ ...data, shopId }).returning();
+  return row;
+}
+
+/** Latest open delivery order of a customer that has no location yet (for WhatsApp location messages). */
+export const openDeliveryOrderWithoutLocation = (shopId: number, phone: string) =>
+  db.query.orders.findFirst({
+    where: and(
+      eq(orders.shopId, shopId),
+      eq(orders.customerPhone, phone),
+      eq(orders.fulfilment, "delivery"),
+      inArray(orders.status, ["new", "accepted", "ready"]),
+      sql`${orders.lat} is null`,
+      gte(orders.createdAt, new Date(Date.now() - 24 * 3600_000)),
+    ),
+    orderBy: [desc(orders.createdAt)],
+  });

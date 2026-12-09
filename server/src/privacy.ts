@@ -12,6 +12,7 @@ export function privacyHtml(shopName: string) {
 <ul>
 <li>Your name, WhatsApp phone number, delivery address (only for delivery orders) and any note you add to an order.</li>
 <li>The items you order, order totals and order status.</li>
+<li>For delivery orders, the location you choose on the map or send on WhatsApp – only with your permission, only to deliver that order. Delivery staff see it for that order only.</li>
 <li>Messages you send to the shop's WhatsApp number, so the shop can reply and process your order.</li>
 </ul>
 <h2>How we use it</h2>

@@ -10,6 +10,7 @@ import { events } from "../lib/events.js";
 import { HHMM } from "../lib/shopRules.js";
 import { saveUpload, UploadError } from "../lib/uploads.js";
 import { requireAdmin } from "./auth.js";
+import { VEHICLES } from "../lib/geo.js";
 import { dayRange, localDate, ordersCsv, summarize } from "../lib/reports.js";
 import { createMissingTemplates, templateStatuses } from "../lib/templates.js";
 
@@ -66,6 +67,11 @@ const ShopPatch = z.object({
   themeColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Pick a colour like #075e54").optional(),
   tagline: z.string().trim().max(80).nullable().optional(),
   dailySummary: z.boolean().optional(),
+  lat: z.number().min(-90).max(90).nullable().optional(),
+  lng: z.number().min(-180).max(180).nullable().optional(),
+  deliveryRadiusKm: z.number().min(0.5).max(100).nullable().optional(),
+  feePerKm: z.number().min(0).max(1000).optional(),
+  prepMinutes: z.number().int().min(1).max(240).optional(),
 });
 adminRouter.patch("/shop", async (req, res) => {
   const shop = await currentShop();
@@ -171,16 +177,23 @@ adminRouter.get("/orders", async (req, res) => {
 });
 
 const OrderPatch = z.object({
-  status: z.enum(["new", "accepted", "ready", "completed", "cancelled"]).optional(),
+  status: z.enum(["new", "accepted", "ready", "out_for_delivery", "completed", "cancelled"]).optional(),
   paymentStatus: z.enum(["unpaid", "paid"]).optional(),
+  riderId: z.number().int().nullable().optional(), // who takes it, when status = out_for_delivery
 });
-
 adminRouter.patch("/orders/:id", async (req, res) => {
   const shop = await currentShop();
-  const body = OrderPatch.parse(req.body);
+  const { riderId, ...body } = OrderPatch.parse(req.body);
   const existing = await repo.getOrder(shop.id, Number(req.params.id));
   if (!existing) return res.status(404).json({ error: "Order not found" });
-  const order = await repo.updateOrder(existing.id, body);
+  const extra: { riderId?: number | null; outForDeliveryAt?: Date } = {};
+  if (body.status === "out_for_delivery") {
+    if (existing.fulfilment !== "delivery") return res.status(400).json({ error: "This is a pickup order" });
+    if (riderId != null && !(await repo.getRider(shop.id, riderId))) return res.status(400).json({ error: "Choose a delivery person" });
+    extra.riderId = riderId ?? null;
+    extra.outForDeliveryAt = new Date();
+  }
+  const order = await repo.updateOrder(existing.id, { ...body, ...extra });
   if (body.status && body.status !== existing.status) {
     notifyCustomerStatus(shop, order).catch((e) => console.error(e));
   }
@@ -287,4 +300,33 @@ adminRouter.post("/whatsapp/templates", async (_req, res) => {
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
+});
+
+
+// ---------- delivery staff ----------
+const RiderBody = z.object({
+  name: z.string().trim().min(1, "Enter a name").max(60),
+  phone: z.string().transform((v) => v.replace(/\D/g, "")).refine((v) => v.length >= 10 && v.length <= 15, "Enter a valid phone number"),
+  vehicleType: z.enum(VEHICLES as [string, ...string[]]).default("bike"),
+  vehicleNumber: z.string().trim().toUpperCase().max(20).nullable().optional().transform((v) => v || null),
+  isActive: z.boolean().default(true),
+});
+
+adminRouter.get("/riders", async (_req, res) => {
+  const shop = await currentShop();
+  res.json(await repo.listRiders(shop.id));
+});
+adminRouter.post("/riders", async (req, res) => {
+  const shop = await currentShop();
+  const body = RiderBody.parse(req.body);
+  if (body.phone.length === 10 && shop.currency === "INR") body.phone = `91${body.phone}`;
+  res.status(201).json(await repo.saveRider(shop.id, { ...body, vehicleNumber: body.vehicleNumber ?? null }));
+});
+adminRouter.put("/riders/:id", async (req, res) => {
+  const shop = await currentShop();
+  const body = RiderBody.parse(req.body);
+  if (body.phone.length === 10 && shop.currency === "INR") body.phone = `91${body.phone}`;
+  const row = await repo.saveRider(shop.id, { ...body, vehicleNumber: body.vehicleNumber ?? null }, Number(req.params.id));
+  if (!row) return res.status(404).json({ error: "Not found" });
+  res.json(row);
 });

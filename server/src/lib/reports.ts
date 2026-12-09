@@ -53,7 +53,7 @@ export function summarize(orders: OrderLike[], timezone: string) {
   return {
     orders: valid.length,
     cancelled: orders.length - valid.length,
-    open: orders.filter((o) => ["new", "accepted", "ready"].includes(o.status)).length,
+    open: orders.filter((o) => ["new", "accepted", "ready", "out_for_delivery"].includes(o.status)).length,
     revenue,
     average: valid.length ? round(revenue / valid.length) : 0,
     paid: round(valid.filter((o) => o.paymentStatus === "paid").reduce((s, o) => s + o.total, 0)),

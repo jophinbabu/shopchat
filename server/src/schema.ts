@@ -25,6 +25,12 @@ export const shops = sqliteTable("shops", {
   deliveryFee: real("delivery_fee").notNull().default(0),
   freeDeliveryAbove: real("free_delivery_above"), // e.g. free delivery for orders above 500
   minOrder: real("min_order").notNull().default(0), // minimum item total to place an order
+  // Delivery by distance. Shop location is needed for distance, radius and fee-per-km.
+  lat: real("lat"),
+  lng: real("lng"),
+  deliveryRadiusKm: real("delivery_radius_km"), // empty = no limit
+  feePerKm: real("fee_per_km").notNull().default(0), // added on top of deliveryFee
+  prepMinutes: integer("prep_minutes").notNull().default(15), // typical time to prepare an order
   // Branding on the store page
   logoUrl: text("logo_url"),
   themeColor: text("theme_color").notNull().default("#075e54"),
@@ -81,16 +87,34 @@ export const orders = sqliteTable(
     fulfilment: text("fulfilment").notNull().default("pickup"), // pickup | delivery
     address: text("address"),
     note: text("note"),
-    status: text("status").notNull().default("new"), // new | accepted | ready | completed | cancelled
+    status: text("status").notNull().default("new"), // new | accepted | ready | out_for_delivery | completed | cancelled
     paymentStatus: text("payment_status").notNull().default("unpaid"), // unpaid | paid
     subtotal: real("subtotal").notNull().default(0), // items only
     deliveryFee: real("delivery_fee").notNull().default(0),
     total: real("total").notNull(), // subtotal + delivery fee
+    // Delivery location (customer's map pin or WhatsApp location) and distance from the shop
+    lat: real("lat"),
+    lng: real("lng"),
+    distanceKm: real("distance_km"),
+    riderId: integer("rider_id").references(() => riders.id, { onDelete: "set null" }),
+    outForDeliveryAt: integer("out_for_delivery_at", { mode: "timestamp_ms" }),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(now),
   },
   (t) => [index("orders_shop_created").on(t.shopId, t.createdAt)],
 );
+
+/** Delivery staff. */
+export const riders = sqliteTable("riders", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  phone: text("phone").notNull(),
+  vehicleType: text("vehicle_type").notNull().default("bike"), // bike | scooter | cycle | car | walk
+  vehicleNumber: text("vehicle_number"),
+  isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+});
 
 export const orderItems = sqliteTable("order_items", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -120,6 +144,7 @@ export const itemVariantsRelations = relations(itemVariants, ({ one }) => ({
 }));
 export const ordersRelations = relations(orders, ({ one, many }) => ({
   shop: one(shops, { fields: [orders.shopId], references: [shops.id] }),
+  rider: one(riders, { fields: [orders.riderId], references: [riders.id] }),
   items: many(orderItems),
 }));
 export const orderItemsRelations = relations(orderItems, ({ one }) => ({

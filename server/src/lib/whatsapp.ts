@@ -81,6 +81,7 @@ export interface IncomingMessage {
   name?: string;
   text?: string; // typed text
   buttonId?: string; // id of a tapped quick-reply button
+  location?: { lat: number; lng: number; address?: string };
 }
 
 export function extractMessages(body: any): IncomingMessage[] {
@@ -95,6 +96,8 @@ export function extractMessages(body: any): IncomingMessage[] {
         else if (m.type === "interactive")
           out.push({ from: m.from, name, buttonId: m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id });
         else if (m.type === "button") out.push({ from: m.from, name, text: m.button?.text ?? "" });
+        else if (m.type === "location" && typeof m.location?.latitude === "number")
+          out.push({ from: m.from, name, location: { lat: m.location.latitude, lng: m.location.longitude, address: m.location.address ?? m.location.name } });
       }
     }
   }

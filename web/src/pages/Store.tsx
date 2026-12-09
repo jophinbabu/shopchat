@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, money, type Menu, type MenuItem, deliveryFeeFor, type ShopPublic } from "../api";
+import MapPicker from "../components/MapPicker";
+import { minutesRange, reverseGeocode, roadKm, travelMinutes, type Point } from "../geo";
 
 type CartKey = string; // `${itemId}:${variantId ?? ""}`
 interface CartLine { item: MenuItem; variantId: number | null; qty: number }
@@ -9,7 +11,7 @@ const keyOf = (itemId: number, variantId: number | null) => `${itemId}:${variant
 
 /** The customer's details are remembered on their own phone (never sent anywhere until they order). */
 const ME_KEY = "shopchat_me";
-interface Me { name: string; phone: string; address: string }
+interface Me { name: string; phone: string; address: string; lat?: number; lng?: number }
 function loadMe(): Me {
   try {
     return { name: "", phone: "", address: "", ...JSON.parse(localStorage.getItem(ME_KEY) ?? "{}") };
@@ -211,7 +213,9 @@ function ShopInfo({ shop }: { shop: ShopPublic }) {
   const bits: string[] = [];
   if (shop.minOrder > 0) bits.push(`Min. order ${money(shop.minOrder, c)}`);
   if (shop.deliveryEnabled) {
-    bits.push(shop.deliveryFee > 0 ? `Delivery ${money(shop.deliveryFee, c)}` : "Free delivery");
+    if (shop.feePerKm > 0) bits.push(`Delivery ${money(shop.deliveryFee, c)} + ${money(shop.feePerKm, c)}/km`);
+    else bits.push(shop.deliveryFee > 0 ? `Delivery ${money(shop.deliveryFee, c)}` : "Free delivery");
+    if (shop.deliveryRadiusKm) bits.push(`within ${shop.deliveryRadiusKm} km`);
     if (shop.deliveryFee > 0 && shop.freeDeliveryAbove) bits.push(`free above ${money(shop.freeDeliveryAbove, c)}`);
   } else bits.push("Pickup only");
   if (!shop.pickupEnabled) bits.push("Delivery only");
@@ -234,10 +238,24 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
   const [remember, setRemember] = useState(true);
   const [website, setWebsite] = useState(""); // hidden spam trap
   const [fulfilment, setFulfilment] = useState<"pickup" | "delivery">(shop.pickupEnabled ? "pickup" : "delivery");
-  const fee = deliveryFeeFor(shop, fulfilment, subtotal);
+  const [point, setPoint] = useState<Point | null>(me.lat != null && me.lng != null ? { lat: me.lat, lng: me.lng } : null);
+  const shopPoint = shop.lat != null && shop.lng != null ? { lat: shop.lat, lng: shop.lng } : null;
+  const km = fulfilment === "delivery" && point && shopPoint ? roadKm(shopPoint, point) : null;
+  const outside = km != null && !!shop.deliveryRadiusKm && km > shop.deliveryRadiusKm;
+  const needPin = fulfilment === "delivery" && shop.needsLocation && !point;
+  const fee = deliveryFeeFor(shop, fulfilment, subtotal, km);
+  const etaMinutes = shop.prepMinutes + (fulfilment === "delivery" ? travelMinutes(km ?? 3) : 0);
   const total = subtotal + fee;
   const shortBy = shop.minOrder > 0 ? shop.minOrder - subtotal : 0;
   const [address, setAddress] = useState(me.address);
+  const addressTouched = useRef(Boolean(me.address));
+  async function pickPoint(p: Point) {
+    setPoint(p);
+    if (!addressTouched.current) {
+      const a = await reverseGeocode(p);
+      if (a && !addressTouched.current) setAddress(a);
+    }
+  }
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -251,11 +269,13 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         customerPhone: phone,
         fulfilment,
         address: fulfilment === "delivery" ? address : null,
+        lat: fulfilment === "delivery" ? point?.lat ?? null : null,
+        lng: fulfilment === "delivery" ? point?.lng ?? null : null,
         note,
         items: lines.map((l) => ({ itemId: l.item.id, variantId: l.variantId, qty: l.qty })),
         website,
       });
-      if (remember) saveMe({ name, phone, address });
+      if (remember) saveMe({ name, phone, address, ...(point ? { lat: point.lat, lng: point.lng } : {}) });
       else localStorage.removeItem(ME_KEY);
       onDone(order.code);
     } catch (e: any) {
@@ -296,7 +316,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         </div>
         {fulfilment === "delivery" && (
           <div className="row">
-            <span>Delivery fee</span>
+            <span>Delivery fee{km != null ? <span className="muted"> · {km} km</span> : null}</span>
             <span style={{ textAlign: "right" }}>{fee ? money(fee, currency) : "Free"}</span>
           </div>
         )}
@@ -322,9 +342,15 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         </div>
         {fulfilment === "delivery" && (
           <>
-            <label>Delivery address</label>
-            <textarea value={address} onChange={(e) => setAddress(e.target.value)} placeholder="House, street, landmark" />
+            <label>Delivery location {shop.needsLocation ? "" : "(optional, helps the delivery person)"}</label>
+            <MapPicker value={point} onChange={pickPoint} shop={shopPoint} radiusKm={shop.deliveryRadiusKm} height={220} />
+            {outside && <div className="error">Sorry, we deliver only within {shop.deliveryRadiusKm} km. This spot is about {km} km away. Choose pickup or another address.</div>}
+            <label>Address details</label>
+            <textarea value={address} onChange={(e) => { addressTouched.current = true; setAddress(e.target.value); }} placeholder="House / flat no., street, landmark" />
           </>
+        )}
+        {!outside && (fulfilment === "pickup" || point || !shop.needsLocation) && (
+          <p className="eta-line">⏱️ {fulfilment === "delivery" ? `Arrives in ${minutesRange(etaMinutes)}` : `Ready for pickup in ${minutesRange(etaMinutes)}`}</p>
         )}
         <input className="hp" tabIndex={-1} autoComplete="off" aria-hidden="true" value={website} onChange={(e) => setWebsite(e.target.value)} name="website" />
         <label className="switch" style={{ marginTop: 8 }}><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember my details on this phone</label>
@@ -335,7 +361,8 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         {shortBy > 0 && <div className="notice">Minimum order is {money(shop.minOrder, currency)}. Add {money(shortBy, currency)} more.</div>}
         {error && <div className="error">{error}</div>}
         <div className="spacer" />
-        <button className="btn block" disabled={busy || !shop.isOpen || shortBy > 0 || !name || !phone} onClick={submit}>
+        {needPin && <div className="notice">Set your delivery location on the map to see the fee and place the order.</div>}
+        <button className="btn block" disabled={busy || !shop.isOpen || shortBy > 0 || !name || !phone || needPin || outside} onClick={submit}>
           {busy ? "Placing order…" : `Place order · ${money(total, currency)}`}
         </button>
         <p className="muted center" style={{ fontSize: ".8rem" }}>You'll get the confirmation on WhatsApp.</p>

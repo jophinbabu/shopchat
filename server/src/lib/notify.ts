@@ -2,6 +2,7 @@ import { config } from "../config.js";
 import * as repo from "../repo.js";
 import { wa } from "./whatsapp.js";
 import { TEMPLATES } from "./templates.js";
+import { estimateArrival, type Vehicle } from "./geo.js";
 
 /**
  * Order notifications. WhatsApp rule: a normal message is only allowed within 24 hours of the
@@ -18,7 +19,9 @@ type OrderWithItems = {
   deliveryFee?: number;
   items: { name: string; qty: number; unitPrice: number }[];
 };
-type ShopLite = { id: number; name: string; slug: string; ownerPhone: string; currency: string };
+type ShopLite = { id: number; name: string; slug: string; ownerPhone: string; currency: string; prepMinutes?: number; timezone?: string };
+type RiderLite = { name: string; phone: string; vehicleType: string; vehicleNumber: string | null } | null | undefined;
+const VEHICLE_ICON: Record<string, string> = { bike: "🏍️", scooter: "🛵", cycle: "🚲", car: "🚗", walk: "🚶" };
 
 export const money = (n: number, currency: string) =>
   currency === "INR" ? `₹${n.toFixed(n % 1 ? 2 : 0)}` : `${currency} ${n.toFixed(2)}`;
@@ -66,15 +69,27 @@ export async function notifyCustomerConfirmation(shop: ShopLite, order: OrderWit
 
 const STATUS_TEXT: Record<string, string> = {
   accepted: "It has been accepted and is being prepared.",
+  out_for_delivery: "It is out for delivery.",
   ready: "It is ready!",
   completed: "It is completed. Thank you for ordering!",
   cancelled: "It was cancelled by the shop. Please contact them for details.",
 };
 
-export async function notifyCustomerStatus(shop: ShopLite, order: OrderWithItems & { status: string }) {
+export async function notifyCustomerStatus(
+  shop: ShopLite,
+  order: OrderWithItems & { status: string; createdAt: Date; outForDeliveryAt: Date | null; distanceKm: number | null; rider?: RiderLite },
+) {
   const base = STATUS_TEXT[order.status];
   if (!base) return;
-  const extra = order.status === "ready" ? (order.fulfilment === "delivery" ? " It's on the way." : " You can pick it up now.") : "";
+  let extra = "";
+  if (order.status === "ready") extra = order.fulfilment === "delivery" ? " It will leave for delivery soon." : " You can pick it up now.";
+  if (order.status === "out_for_delivery") {
+    const r = order.rider;
+    const eta = estimateArrival(order, shop.prepMinutes ?? 15, (r?.vehicleType as Vehicle) ?? "bike");
+    const time = eta ? eta.at.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: shop.timezone ?? "Asia/Kolkata" }) : "";
+    if (r) extra += ` ${r.name} is bringing it ${VEHICLE_ICON[r.vehicleType] ?? ""} ${r.vehicleNumber ?? ""} – call +${r.phone}.`.replace(/\s+/g, " ");
+    if (eta) extra += ` Expected around ${time} (about ${eta.minutes} min).`;
+  }
   const track = `${config.publicBaseUrl}/o/${order.code}`;
   await smartSend(shop.id, order.customerPhone, `Your order *#${order.code}* at ${shop.name}: ${base}${extra}`, {
     name: TEMPLATES.orderUpdate,

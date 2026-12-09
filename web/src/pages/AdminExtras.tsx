@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
-import { admin, auth, money, type AdminOrder, type Category, type Customer, type Shop, type Summary, type TemplateStatus } from "../api";
+import { admin, auth, money, type AdminOrder, type Category, type Customer, type Rider, type Shop, type Summary, type TemplateStatus } from "../api";
+import { VEHICLE_ICON, VEHICLE_LABEL, directionsUrl, type Point } from "../geo";
 
 type Client = ReturnType<typeof admin>;
 
@@ -264,7 +265,7 @@ export function Poster({ shop }: { shop: Shop }) {
 
 // ---------------- Kitchen / receipt slip ----------------
 /** Opens a small print window sized for 58/80 mm thermal printers (also fine on A4). */
-export function printSlip(order: AdminOrder, shop: Pick<Shop, "name" | "currency">) {
+export function printSlip(order: AdminOrder, shop: Pick<Shop, "name" | "currency">, shopPoint?: Point | null) {
   const w = window.open("", "_blank", "width=380,height=640");
   if (!w) return alert("Allow pop-ups to print order slips.");
   const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
@@ -281,7 +282,10 @@ export function printSlip(order: AdminOrder, shop: Pick<Shop, "name" | "currency
     <div class="big">#${esc(order.code)}</div>
     <div class="c"><b>${order.fulfilment === "delivery" ? "DELIVERY" : "PICKUP"}</b></div><hr>
     <div>${esc(order.customerName)} · +${esc(order.customerPhone)}</div>
-    ${order.fulfilment === "delivery" && order.address ? `<div>${esc(order.address)}</div>` : ""}<hr>
+    ${order.fulfilment === "delivery" && order.address ? `<div>${esc(order.address)}</div>` : ""}
+    ${order.fulfilment === "delivery" && order.distanceKm != null ? `<div>Distance: ${order.distanceKm} km</div>` : ""}
+    ${order.rider ? `<div>Rider: ${esc(order.rider.name)} ${esc(order.rider.vehicleNumber ?? "")}</div>` : ""}
+    ${order.fulfilment === "delivery" && order.lat != null && order.lng != null ? `<div style="word-break:break-all;font-size:10px">${esc(directionsUrl({ lat: order.lat, lng: order.lng }, shopPoint))}</div>` : ""}<hr>
     <table>${order.items.map((i) => `<tr><td>${i.qty} × ${esc(i.name)}</td><td class="r">${m(i.qty * i.unitPrice)}</td></tr>`).join("")}</table><hr>
     <table>
       ${order.deliveryFee ? `<tr><td>Items</td><td class="r">${m(order.subtotal)}</td></tr><tr><td>Delivery</td><td class="r">${m(order.deliveryFee)}</td></tr>` : ""}
@@ -339,6 +343,105 @@ export function WhatsAppTemplates({ client }: { client: Client }) {
         {busy ? "Submitting…" : missing ? "Set up WhatsApp templates" : "All templates submitted"}
       </button>{" "}
       <button className="btn light" onClick={() => client.templates().then(setList).catch((e) => setError(e.message))}>Refresh status</button>
+    </div>
+  );
+}
+
+// ---------------- Delivery staff ----------------
+const VEHICLES = ["bike", "scooter", "cycle", "car", "walk"];
+type RiderForm = { id?: number; name: string; phone: string; vehicleType: string; vehicleNumber: string; isActive: boolean };
+
+export function Delivery({ client }: { client: Client }) {
+  const [list, setList] = useState<Rider[]>([]);
+  const [editing, setEditing] = useState<RiderForm | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(() => client.riders().then(setList).catch((e) => setError(e.message)), [client]);
+  useEffect(() => { load(); }, [load]);
+
+  async function save() {
+    if (!editing) return;
+    setError("");
+    try {
+      await client.saveRider({ ...editing, vehicleNumber: editing.vehicleNumber || null });
+      setEditing(null);
+      load();
+    } catch (e: any) {
+      setError(e.message);
+    }
+  }
+
+  return (
+    <>
+      <div className="toolbar">
+        <button className="btn" onClick={() => setEditing({ name: "", phone: "", vehicleType: "bike", vehicleNumber: "", isActive: true })}>+ Add delivery person</button>
+        <span className="muted">Choose who takes an order when you tap “Out for delivery”. The customer sees their name, vehicle and a call button.</span>
+      </div>
+      {error && !editing && <div className="error">{error}</div>}
+      <div className="grid">
+        {list.map((r) => (
+          <div key={r.id} className="card rider-card" style={{ opacity: r.isActive ? 1 : 0.55 }}>
+            <div className="rider-icon">{VEHICLE_ICON[r.vehicleType] ?? "🛵"}</div>
+            <div style={{ flex: 1 }}>
+              <strong>{r.name}</strong> {!r.isActive && <span className="badge">off duty</span>}
+              <div className="muted" style={{ fontSize: ".85rem" }}>{VEHICLE_LABEL[r.vehicleType]}{r.vehicleNumber ? ` · ${r.vehicleNumber}` : ""} · +{r.phone}</div>
+            </div>
+            <button className="btn small light" onClick={() => setEditing({ ...r, vehicleNumber: r.vehicleNumber ?? "" })}>Edit</button>
+          </div>
+        ))}
+      </div>
+      {list.length === 0 && <p className="muted">No delivery staff yet. Add yourself or your delivery boy to start.</p>}
+
+      {editing && (
+        <div className="sheet-bg" onClick={() => setEditing(null)}>
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <h2>{editing.id ? "Edit delivery person" : "Add delivery person"}</h2>
+            <label>Name</label>
+            <input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} placeholder="e.g. Rahul" />
+            <label>Phone (customers can call this number)</label>
+            <input value={editing.phone} inputMode="tel" onChange={(e) => setEditing({ ...editing, phone: e.target.value })} placeholder="e.g. 98765 43210" />
+            <label>Vehicle</label>
+            <div className="seg">
+              {VEHICLES.map((v) => (
+                <button key={v} className={editing.vehicleType === v ? "on" : ""} onClick={() => setEditing({ ...editing, vehicleType: v })} title={VEHICLE_LABEL[v]}>
+                  {VEHICLE_ICON[v]}
+                </button>
+              ))}
+            </div>
+            <small className="muted">{VEHICLE_LABEL[editing.vehicleType]}</small>
+            {!["cycle", "walk"].includes(editing.vehicleType) && (
+              <>
+                <label>Vehicle number (optional)</label>
+                <input value={editing.vehicleNumber} onChange={(e) => setEditing({ ...editing, vehicleNumber: e.target.value.toUpperCase() })} placeholder="e.g. KL-07-AB-1234" />
+              </>
+            )}
+            <label className="switch" style={{ marginTop: 10 }}><input type="checkbox" checked={editing.isActive} onChange={(e) => setEditing({ ...editing, isActive: e.target.checked })} /> On duty (can be chosen for deliveries)</label>
+            {error && <div className="error">{error}</div>}
+            <div className="spacer" />
+            <button className="btn block" disabled={!editing.name || !editing.phone} onClick={save}>Save</button>
+            <button className="btn block light" style={{ marginTop: 8 }} onClick={() => setEditing(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** "Who is taking order #K7P2?" sheet shown when tapping Out for delivery. */
+export function RiderPicker({ riders, order, onPick, onClose }: { riders: Rider[]; order: AdminOrder; onPick: (riderId: number | null) => void; onClose: () => void }) {
+  return (
+    <div className="sheet-bg" onClick={onClose}>
+      <div className="sheet" onClick={(e) => e.stopPropagation()}>
+        <h2>Who is delivering #{order.code}?</h2>
+        {order.distanceKm != null && <p className="muted" style={{ marginTop: 0 }}>{order.distanceKm} km · {order.address}</p>}
+        {riders.map((r) => (
+          <button key={r.id} className="btn block light rider-choice" onClick={() => onPick(r.id)}>
+            <span style={{ fontSize: 22 }}>{VEHICLE_ICON[r.vehicleType] ?? "🛵"}</span> {r.name}{r.vehicleNumber ? ` · ${r.vehicleNumber}` : ""}
+          </button>
+        ))}
+        {riders.length === 0 && <p className="muted">No delivery staff on duty. Add them in the 🛵 Delivery tab.</p>}
+        <button className="btn block" style={{ marginTop: 10 }} onClick={() => onPick(null)}>Send without choosing a person</button>
+        <button className="btn block light" style={{ marginTop: 8 }} onClick={onClose}>Cancel</button>
+      </div>
     </div>
   );
 }

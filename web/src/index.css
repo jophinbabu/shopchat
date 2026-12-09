@@ -145,3 +145,12 @@ h3 { margin: 18px 0 6px; }
   .poster h1 { font-size: 34pt; }
   .poster-cta { font-size: 24pt; }
 }
+
+/* maps & delivery */
+.map { width: 100%; border-radius: 12px; border: 1px solid var(--line); overflow: hidden; z-index: 0; }
+.map-pin { background: none; border: 0; line-height: 1; filter: drop-shadow(0 2px 2px rgba(0,0,0,.35)); }
+.eta-line { background: #e8f6f2; color: #0b5d50; padding: 8px 12px; border-radius: 10px; margin: 10px 0 0; font-size: .95rem; }
+.rider-card { display: flex; gap: 12px; align-items: center; }
+.rider-icon { font-size: 34px; width: 52px; height: 52px; display: grid; place-items: center; background: #eef6f4; border-radius: 50%; }
+.badge.purple { background: #efe7ff; color: #5b2bb5; }
+.rider-choice { display: flex; align-items: center; gap: 10px; justify-content: flex-start; margin-top: 8px; text-align: left; }
