@@ -128,3 +128,13 @@ export async function notifyPayment(shop: ShopLite, order: OrderWithItems, recei
     params: [order.code, shop.name, msg, track],
   });
 }
+
+/** Tell the owner a customer cancelled (within the 2-minute window). */
+export async function notifyOwnerCancelled(shop: ShopLite, order: OrderWithItems & { paymentStatus?: string; paymentMethod?: string }) {
+  const paid = order.paymentMethod === "upi" && order.paymentStatus && order.paymentStatus !== "unpaid";
+  const msg = `The customer ${order.customerName} cancelled order #${order.code} (${money(order.total, shop.currency)}).${paid ? " They said they paid by UPI – please refund them." : ""}`;
+  await smartSend(shop.id, shop.ownerPhone, `❌ ${msg}`, {
+    name: TEMPLATES.orderUpdate,
+    params: [order.code, shop.name, msg, `${config.publicBaseUrl}/admin`],
+  });
+}

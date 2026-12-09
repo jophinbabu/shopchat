@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, money, type Menu, type MenuItem, deliveryFeeFor, type PublicOrder, type ShopPublic } from "../api";
 import MapPicker from "../components/MapPicker";
+import Icon from "../components/Icon";
 import { minutesRange, reverseGeocode, roadKm, travelMinutes, type Point } from "../geo";
 import {
   friendlyError, loadCart, loadMe, myOrders, newClientKey, rememberOrder, saveCart, saveMe, type SavedCart, type SavedLine,
@@ -178,47 +179,53 @@ export default function Store() {
 
   const detailId = hash.startsWith("item-") ? Number(hash.slice(5)) : null;
   const detail = detailId ? menu.items.find((i) => i.id === detailId) ?? null : null;
-  const prepText = menu.shop.pickupEnabled
-    ? `Ready in about ${menu.shop.prepMinutes} min${menu.shop.deliveryEnabled ? " · delivery adds travel time" : ""}`
-    : `Delivered in about ${menu.shop.prepMinutes + 10}+ min`;
+  const shop = menu.shop;
+  const deliveryOn = shop.deliveryEnabled && !shop.deliveryPausedUntil;
+  const theme = { ["--brand" as string]: shop.themeColor || undefined } as React.CSSProperties;
 
   return (
-    <>
-      <header className="topbar" style={{ background: menu.shop.themeColor || undefined }}>
-        <div style={{ display: "flex", gap: 10, alignItems: "center", minWidth: 0 }}>
-          {menu.shop.logoUrl && <img className="logo" src={menu.shop.logoUrl} alt="" />}
-          <div style={{ minWidth: 0 }}>
-            <h1>{menu.shop.name}</h1>
-            <small>
-              {menu.shop.tagline ? `${menu.shop.tagline} · ` : ""}
-              {menu.shop.isOpen ? "🟢 Open" : "🔴 Closed"}
-              {menu.shop.openTime && menu.shop.closeTime ? ` · ${menu.shop.openTime}–${menu.shop.closeTime}` : ""}
-            </small>
-          </div>
+    <div className="store-bg" style={theme}>
+      <header className="store-header">
+        {shop.logoUrl ? <img className="store-logo" src={shop.logoUrl} alt="" /> : <div className="store-logo letter" aria-hidden>{shop.name.slice(0, 1)}</div>}
+        <div style={{ minWidth: 0 }}>
+          <h1>{shop.name}</h1>
+          {shop.tagline && <p className="tagline">{shop.tagline}</p>}
         </div>
         {orders.length > 0 && (
-          <button className="btn small light" onClick={() => openSheet("orders")}>🧾 My orders{activeOrders.length ? ` (${activeOrders.length})` : ""}</button>
+          <div className="head-actions">
+            <button className="btn small light" onClick={() => openSheet("orders")}>
+              <Icon name="receipt" size={16} /> My orders{activeOrders.length ? ` · ${activeOrders.length}` : ""}
+            </button>
+          </div>
         )}
       </header>
+      <div className="store-facts"><ShopFacts shop={shop} /></div>
 
       <div className="page store">
+        {!shop.isOpen && <div className="banner warn"><Icon name="clock" /><div><strong>{shop.closedMessage ?? "Closed right now"}</strong><br />You can browse and fill your cart; ordering opens when the shop opens.</div></div>}
+        {shop.isOpen && shop.busy && <div className="banner warn"><Icon name="zap" /><div><strong>The kitchen is busy</strong><br />Orders are taking about {shop.busy.extraMinutes} minutes longer than usual.</div></div>}
+        {shop.isOpen && shop.deliveryEnabled && shop.deliveryPausedText && (
+          <div className="banner info"><Icon name="pause" /><div><strong>{shop.deliveryPausedText}</strong>{shop.pickupEnabled ? <><br />Pickup orders are still welcome.</> : null}</div></div>
+        )}
         {activeOrders.map((o) => (
           <Link key={o.code} to={`/o/${o.code}`} className="active-order">
-            <span>🧾 Order <strong>#{o.code}</strong> · {STATUS_TEXT[o.status]}{o.paymentMethod === "upi" && o.paymentStatus === "unpaid" ? " · not paid yet" : ""}</span>
-            <span>Track →</span>
+            <span className="ao-icon"><Icon name="receipt" /></span>
+            <span className="ao-text">
+              <strong>Order #{o.code} · {STATUS_TEXT[o.status]}</strong>
+              <span>{o.paymentMethod === "upi" && o.paymentStatus === "unpaid" ? "Payment pending · " : ""}Tap to track</span>
+            </span>
+            <Icon name="chevronRight" />
           </Link>
         ))}
-        {!menu.shop.isOpen && <div className="notice">{menu.shop.closedMessage ?? "We're closed right now"}. You can browse and fill your cart, but ordering is paused.</div>}
-        <ShopInfo shop={menu.shop} />
-        {menu.shop.isOpen && <p className="muted" style={{ fontSize: ".85rem", margin: "2px 0 0" }}>⏱️ {prepText}</p>}
-        {notice && <div className="notice" onClick={() => setNotice("")}>{notice} <small className="muted">(tap to hide)</small></div>}
+        {notice && <div className="notice" onClick={() => setNotice("")} role="status"><Icon name="info" /><div>{notice}</div></div>}
 
         <div className="sticky-tools">
           <div className="search">
-            <input placeholder="Search items…" value={search} onChange={(e) => setSearch(e.target.value)} enterKeyHint="search" />
-            {search && <button className="clear" aria-label="Clear search" onClick={() => setSearch("")}>×</button>}
+            <Icon name="search" />
+            <input placeholder={`Search in ${shop.name}`} value={search} onChange={(e) => setSearch(e.target.value)} enterKeyHint="search" aria-label="Search items" />
+            {search && <button className="clear" aria-label="Clear search" onClick={() => setSearch("")}><Icon name="x" /></button>}
           </div>
-          <div className="tabs">
+          <div className="tabs" role="tablist">
             <button className={`tab ${activeCat === "all" ? "active" : ""}`} onClick={() => setActiveCat("all")}>All</button>
             {menu.categories.map((c) => (
               <button key={c.id} className={`tab ${activeCat === c.id ? "active" : ""}`} onClick={() => setActiveCat(c.id)}>{c.name}</button>
@@ -227,13 +234,15 @@ export default function Store() {
         </div>
 
         {grouped.length === 0 && (
-          <p className="muted center">
-            No items found{search ? ` for “${search}”` : ""}. {search && <button className="btn small light" onClick={() => setSearch("")}>Clear search</button>}
-          </p>
+          <div className="empty">
+            <Icon name="search" size={28} />
+            <strong>No items found{search ? ` for “${search}”` : ""}</strong>
+            {search && <button className="btn small light" onClick={() => setSearch("")}>Clear search</button>}
+          </div>
         )}
         {grouped.map((g) => (
           <section key={g.name}>
-            <h2 className="section-title">{g.name}</h2>
+            <h2 className="section-title">{g.name}<small>{g.items.length}</small></h2>
             {g.items.map((item) => (
               <ItemRow key={item.id} item={item} currency={currency} cart={cart} onChange={change} onOpen={() => openSheet(`item-${item.id}`)} />
             ))}
@@ -244,8 +253,8 @@ export default function Store() {
 
       {count > 0 && hash !== "cart" && (
         <button className="cartbar" onClick={() => openSheet("cart")}>
-          <span>🛒 {count} item{count > 1 ? "s" : ""} · {money(subtotal, currency)}</span>
-          <span>{menu.shop.isOpen ? "Checkout →" : "View cart →"}</span>
+          <span className="cb-left"><small>{count} item{count > 1 ? "s" : ""} added</small><strong>{money(subtotal, currency)}</strong></span>
+          <span className="cb-right">{shop.isOpen ? "View cart" : "View cart"} <Icon name="chevronRight" /></span>
         </button>
       )}
 
@@ -254,14 +263,17 @@ export default function Store() {
       {hash === "orders" && (
         <div className="sheet-bg" onClick={closeSheet}>
           <div className="sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="row"><h2>My orders</h2><div style={{ flex: "0 0 auto" }}><button className="btn small light" onClick={closeSheet}>Close</button></div></div>
+            <div className="sheet-head"><h2>My orders</h2><button className="icon-btn" aria-label="Close" onClick={closeSheet}><Icon name="x" /></button></div>
             {orders.map((o) => (
               <Link key={o.code} to={`/o/${o.code}`} className="order-link">
-                <div><strong>#{o.code}</strong> · {new Date(o.createdAt).toLocaleDateString([], { day: "numeric", month: "short" })} · {money(o.total, o.currency)}</div>
-                <span className={`badge ${ACTIVE.includes(o.status) ? "blue" : o.status === "cancelled" ? "red" : ""}`}>{STATUS_TEXT[o.status] ?? o.status}</span>
+                <div>
+                  <strong>#{o.code}</strong>
+                  <div className="muted" style={{ fontSize: ".84rem" }}>{new Date(o.createdAt).toLocaleDateString([], { day: "numeric", month: "short" })} · {o.items.length} item{o.items.length > 1 ? "s" : ""} · {money(o.total, o.currency)}</div>
+                </div>
+                <span className={`badge dot ${ACTIVE.includes(o.status) ? "blue" : o.status === "cancelled" ? "red" : "green"}`}>{STATUS_TEXT[o.status] ?? o.status}</span>
               </Link>
             ))}
-            <p className="muted" style={{ fontSize: ".8rem" }}>Orders placed on this phone.</p>
+            <p className="hint">Orders placed on this phone.</p>
           </div>
         </div>
       )}
@@ -272,7 +284,8 @@ export default function Store() {
           currency={currency}
           lines={lines}
           subtotal={subtotal}
-          shop={menu.shop}
+          shop={shop}
+          deliveryOn={deliveryOn}
           draft={draft}
           onDraft={(d) => setDraft((x) => ({ ...x, ...d }))}
           onChange={change}
@@ -286,7 +299,7 @@ export default function Store() {
           }}
           onDone={(order, extra) => {
             leaving.current = true;
-            rememberOrder({ code: order.code, slug, shopName: menu.shop.name, total: order.total, currency, createdAt: String(order.createdAt), ...extra });
+            rememberOrder({ code: order.code, slug, shopName: shop.name, total: order.total, currency, createdAt: String(order.createdAt), cancelToken: order.cancelToken, ...extra });
             setCart({});
             setDraft({});
             saveCart(slug, null);
@@ -294,16 +307,16 @@ export default function Store() {
           }}
         />
       )}
-    </>
+    </div>
   );
 }
 
-function Stepper({ qty, onMinus, onPlus, label }: { qty: number; onMinus: () => void; onPlus: () => void; label: string }) {
+function Stepper({ qty, onMinus, onPlus, label, variant = "" }: { qty: number; onMinus: () => void; onPlus: () => void; label: string; variant?: string }) {
   return (
-    <div className="qty">
-      <button onClick={onMinus} aria-label={`Remove one ${label}`}>−</button>
+    <div className={`qty ${variant}`}>
+      <button onClick={onMinus} aria-label={`Remove one ${label}`}><Icon name="minus" size={16} strokeWidth={2.4} /></button>
       <span aria-live="polite">{qty}</span>
-      <button onClick={onPlus} aria-label={`Add one more ${label}`} disabled={qty >= 99}>+</button>
+      <button onClick={onPlus} aria-label={`Add one more ${label}`} disabled={qty >= 99}><Icon name="plus" size={16} strokeWidth={2.4} /></button>
     </div>
   );
 }
@@ -313,36 +326,29 @@ function ItemRow({ item, currency, cart, onChange, onOpen }: {
   onChange: (item: MenuItem, variantId: number | null, delta: number) => void;
   onOpen: () => void;
 }) {
-  const options = item.variants.length ? item.variants.map((v) => ({ id: v.id as number | null, label: v.name, price: v.price })) : [{ id: null, label: "", price: item.price }];
-  const inCart = options.reduce((s, o) => s + (cart[keyOf(item.id, o.id)]?.qty ?? 0), 0);
+  const hasOptions = item.variants.length > 0;
+  const inCart = hasOptions ? item.variants.reduce((s, v) => s + (cart[keyOf(item.id, v.id)]?.qty ?? 0), 0) : cart[keyOf(item.id, null)]?.qty ?? 0;
+  const fromPrice = hasOptions ? Math.min(...item.variants.map((v) => v.price)) : item.price;
+  let control: React.ReactNode;
+  if (!item.isAvailable) control = <button className="add-btn sold" disabled>Sold out</button>;
+  else if (hasOptions) control = inCart > 0
+    ? <button className="add-btn" onClick={onOpen}>{inCart} ADDED</button>
+    : <button className="add-btn" onClick={onOpen} aria-label={`Add ${item.name}`}>ADD<span className="plus">+</span></button>;
+  else control = inCart > 0
+    ? <Stepper qty={inCart} label={item.name} onMinus={() => onChange(item, null, -1)} onPlus={() => onChange(item, null, 1)} />
+    : <button className="add-btn" onClick={() => onChange(item, null, 1)} aria-label={`Add ${item.name}`}>ADD</button>;
   return (
-    <div className={`card item ${item.isAvailable ? "" : "off"}`}>
-      {item.photoUrl ? (
-        <button className="thumb" onClick={onOpen} aria-label={`Photo and details of ${item.name}`}><img src={item.photoUrl} alt="" loading="lazy" /></button>
-      ) : null}
+    <div className={`menu-item ${item.isAvailable ? "" : "off"}`}>
       <div className="info">
-        <button className="name link-like" onClick={onOpen}>{item.name}{inCart > 0 && <span className="in-cart">{inCart} in cart</span>}</button>
+        <button className="name link-like" onClick={onOpen}>{item.name}</button>
+        <div className="price">{hasOptions ? <span className="muted" style={{ fontWeight: 500 }}>from </span> : null}{money(fromPrice, currency)}</div>
+        {hasOptions && <div className="variants-hint">{item.variants.map((v) => v.name).join(" · ")}</div>}
         {item.description && <div className="desc clamp">{item.description}</div>}
-        {!item.isAvailable && <span className="badge red">Out of stock</span>}
-        {item.isAvailable &&
-          options.map((o) => {
-            const qty = cart[keyOf(item.id, o.id)]?.qty ?? 0;
-            return (
-              <div key={String(o.id)} className="row" style={{ marginTop: 6 }}>
-                <div className="price">
-                  {o.label && <span className="muted" style={{ fontWeight: 400 }}>{o.label} · </span>}
-                  {money(o.price, currency)}
-                </div>
-                <div style={{ flex: "0 0 auto" }}>
-                  {qty === 0 ? (
-                    <button className="btn small ghost" onClick={() => onChange(item, o.id, 1)}>Add</button>
-                  ) : (
-                    <Stepper qty={qty} label={item.name} onMinus={() => onChange(item, o.id, -1)} onPlus={() => onChange(item, o.id, 1)} />
-                  )}
-                </div>
-              </div>
-            );
-          })}
+      </div>
+      <div className={`media ${item.photoUrl ? "" : "no-photo"}`}>
+        {item.photoUrl && <button className="photo" onClick={onOpen} aria-label={`Photo and details of ${item.name}`}><img src={item.photoUrl} alt="" loading="lazy" /></button>}
+        <div className="add-wrap">{control}</div>
+        {hasOptions && item.isAvailable && !item.photoUrl && <div className="customise">Options</div>}
       </div>
     </div>
   );
@@ -358,41 +364,62 @@ function ItemSheet({ item, currency, cart, onChange, onClose }: {
     <div className="sheet-bg" onClick={onClose}>
       <div className="sheet item-sheet" onClick={(e) => e.stopPropagation()}>
         {item.photoUrl && <img className="hero" src={item.photoUrl} alt={item.name} />}
-        <h2>{item.name}</h2>
-        {item.description && <p style={{ marginTop: 0 }}>{item.description}</p>}
-        {!item.isAvailable && <div className="notice">Out of stock right now.</div>}
+        <div className="sheet-head" style={{ marginBottom: 6 }}><h2>{item.name}</h2><button className="icon-btn" aria-label="Close" onClick={onClose}><Icon name="x" /></button></div>
+        {item.description && <p className="muted" style={{ marginTop: 0 }}>{item.description}</p>}
+        {!item.isAvailable && <div className="notice"><Icon name="info" />Sold out right now.</div>}
+        {item.isAvailable && item.variants.length > 0 && <h4 style={{ margin: "14px 0 0", fontSize: ".8rem", textTransform: "uppercase", letterSpacing: ".05em", color: "var(--muted)" }}>Choose an option</h4>}
         {item.isAvailable && options.map((o) => {
           const qty = cart[keyOf(item.id, o.id)]?.qty ?? 0;
           return (
-            <div key={String(o.id)} className="row" style={{ padding: "8px 0", borderTop: "1px solid var(--line)" }}>
-              <div className="price">{o.label && <span>{o.label} · </span>}{money(o.price, currency)}</div>
-              <div style={{ flex: "0 0 auto" }}>
-                {qty === 0 ? <button className="btn small" onClick={() => onChange(item, o.id, 1)}>Add</button>
-                  : <Stepper qty={qty} label={item.name} onMinus={() => onChange(item, o.id, -1)} onPlus={() => onChange(item, o.id, 1)} />}
-              </div>
+            <div key={String(o.id)} className="option-row">
+              <div><div style={{ fontWeight: 600 }}>{o.label || "Price"}</div><div className="muted">{money(o.price, currency)}</div></div>
+              {qty === 0 ? <button className="add-btn" style={{ boxShadow: "none" }} onClick={() => onChange(item, o.id, 1)}>ADD</button>
+                : <Stepper qty={qty} label={item.name} variant="compact" onMinus={() => onChange(item, o.id, -1)} onPlus={() => onChange(item, o.id, 1)} />}
             </div>
           );
         })}
-        <button className="btn block light" style={{ marginTop: 12 }} onClick={onClose}>Back to menu</button>
+        <button className="btn block" style={{ marginTop: 16 }} onClick={onClose}>Done</button>
       </div>
     </div>
   );
 }
 
-function ShopInfo({ shop }: { shop: ShopPublic }) {
+function ShopFacts({ shop }: { shop: ShopPublic }) {
   const c = shop.currency;
-  const bits: string[] = [];
-  if (shop.minOrder > 0) bits.push(`Min. order ${money(shop.minOrder, c)}`);
-  if (shop.deliveryEnabled) {
-    if (shop.feePerKm > 0) bits.push(`Delivery ${money(shop.deliveryFee, c)} + ${money(shop.feePerKm, c)}/km`);
-    else bits.push(shop.deliveryFee > 0 ? `Delivery ${money(shop.deliveryFee, c)}` : "Free delivery");
-    if (shop.deliveryRadiusKm) bits.push(`within ${shop.deliveryRadiusKm} km`);
-    if (shop.deliveryFee > 0 && shop.freeDeliveryAbove) bits.push(`free above ${money(shop.freeDeliveryAbove, c)}`);
-  } else bits.push("Pickup only");
-  if (!shop.pickupEnabled) bits.push("Delivery only");
-  const pay = [shop.upiEnabled && "UPI", shop.cashEnabled && "Cash"].filter(Boolean).join(" / ");
-  if (pay) bits.push(`Pay by ${pay}`);
-  return <p className="muted" style={{ fontSize: ".85rem", margin: "8px 0 0" }}>{bits.join(" · ")}</p>;
+  const deliveryOn = shop.deliveryEnabled && !shop.deliveryPausedUntil;
+  let delivery: { title: string; sub: string };
+  if (!shop.deliveryEnabled) delivery = { title: "Pickup only", sub: "Collect from the shop" };
+  else if (!deliveryOn) delivery = { title: shop.pickupEnabled ? "Pickup only" : "Paused", sub: "Delivery paused" };
+  else {
+    const fee = shop.deliveryFee > 0 ? money(shop.deliveryFee, c) + (shop.feePerKm > 0 ? ` + ${money(shop.feePerKm, c)}/km` : "") : shop.feePerKm > 0 ? `${money(shop.feePerKm, c)}/km` : "Free";
+    const subs = [shop.deliveryRadiusKm ? `Within ${shop.deliveryRadiusKm} km` : null, shop.freeDeliveryAbove && (shop.deliveryFee > 0 || shop.feePerKm > 0) ? `Free over ${money(shop.freeDeliveryAbove, c)}` : null].filter(Boolean);
+    delivery = { title: fee === "Free" ? "Free delivery" : `Delivery ${fee}`, sub: subs.join(" · ") || "To your door" };
+  }
+  const pay = [shop.upiEnabled && "UPI", shop.cashEnabled && "Cash"].filter(Boolean).join(" · ");
+  return (
+    <>
+      <div className="facts">
+        <div>
+          <strong><i className={`open-dot ${shop.isOpen ? "" : "closed"}`} /> {shop.isOpen ? "Open" : "Closed"}</strong>
+          <span>{shop.openTime && shop.closeTime ? `${shop.openTime} – ${shop.closeTime}` : "Today"}</span>
+        </div>
+        <div>
+          <strong><Icon name="clock" size={15} /> {minutesRange(shop.prepMinutes)}</strong>
+          <span>{shop.busy ? "Kitchen busy" : shop.pickupEnabled ? "Ready for pickup" : "Preparation"}</span>
+        </div>
+        <div>
+          <strong><Icon name={deliveryOn ? "scooter" : "store"} size={15} /> {delivery.title}</strong>
+          <span>{delivery.sub}</span>
+        </div>
+      </div>
+      {(shop.minOrder > 0 || pay) && (
+        <div className="store-info-line">
+          {shop.minOrder > 0 && <span><Icon name="bag" size={14} />Minimum order {money(shop.minOrder, c)}</span>}
+          {pay && <span><Icon name="wallet" size={14} />Pay by {pay}</span>}
+        </div>
+      )}
+    </>
+  );
 }
 
 /** Phone check matching the server: 10 digits in India (or 91 + 10), otherwise 8–15 digits. */
@@ -407,12 +434,13 @@ function phoneProblem(phone: string, currency: string): string | null {
   return d.length >= 8 && d.length <= 15 ? null : "Enter the number with country code, e.g. 9715XXXXXXXX";
 }
 
-function Checkout({ slug, currency, lines, subtotal, shop, draft, onDraft, onChange, onClose, onMenuChanged, onDone }: {
+function Checkout({ slug, currency, lines, subtotal, shop, deliveryOn, draft, onDraft, onChange, onClose, onMenuChanged, onDone }: {
   slug: string;
   currency: string;
   lines: CartLine[];
   subtotal: number;
   shop: ShopPublic;
+  deliveryOn: boolean; // delivery offered and not paused right now
   draft: Omit<SavedCart, "lines" | "savedAt">;
   onDraft: (d: Partial<Omit<SavedCart, "lines" | "savedAt">>) => void;
   onChange: (item: MenuItem, variantId: number | null, delta: number) => void;
@@ -426,7 +454,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, draft, onDraft, onCha
   const [remember, setRemember] = useState(true);
   const [website, setWebsite] = useState(""); // hidden spam trap
   const defaultFulfilment = shop.pickupEnabled ? "pickup" : "delivery";
-  const fulfilment = draft.fulfilment && (draft.fulfilment === "pickup" ? shop.pickupEnabled : shop.deliveryEnabled) ? draft.fulfilment : defaultFulfilment;
+  const fulfilment = draft.fulfilment && (draft.fulfilment === "pickup" ? shop.pickupEnabled : deliveryOn) ? draft.fulfilment : defaultFulfilment;
   const defaultPayment = shop.cashEnabled || !shop.upiEnabled ? "cash" : "upi";
   const payment = draft.payment && (draft.payment === "upi" ? shop.upiEnabled : shop.cashEnabled) ? draft.payment : defaultPayment;
   const note = draft.note ?? "";
@@ -439,6 +467,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, draft, onDraft, onCha
   const etaMinutes = shop.prepMinutes + (fulfilment === "delivery" ? travelMinutes(km ?? 3) : 0);
   const total = subtotal + fee;
   const shortBy = shop.minOrder > 0 ? shop.minOrder - subtotal : 0;
+  const noWayToGetIt = fulfilment === "delivery" && !deliveryOn; // delivery-only shop with delivery paused
   const [address, setAddress] = useState(me.address);
   const addressTouched = useRef(Boolean(me.address));
   const [busy, setBusy] = useState(false);
@@ -459,7 +488,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, draft, onDraft, onCha
     phone: phoneProblem(phone, currency),
     address: fulfilment === "delivery" && address.trim().length < 5 ? "Enter your house / flat number and street" : null,
   };
-  const hardBlock = busy || !shop.isOpen || shortBy > 0 || needPin || outside;
+  const hardBlock = busy || !shop.isOpen || shortBy > 0 || needPin || outside || noWayToGetIt;
 
   async function submit() {
     setAttempted(true);
@@ -500,104 +529,111 @@ function Checkout({ slug, currency, lines, subtotal, shop, draft, onDraft, onCha
   }
 
   const fieldError = (k: keyof typeof problems) => (attempted && problems[k] ? <div className="field-error">{problems[k]}</div> : null);
+  const showChoice = shop.pickupEnabled && shop.deliveryEnabled;
 
   return (
     <div className="sheet-bg" onClick={onClose}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()}>
-        <div className="row" style={{ marginBottom: 6 }}>
-          <h2>Your order</h2>
-          <div style={{ textAlign: "right", flex: "0 0 auto" }}>
-            <button className="btn small light" onClick={onClose}>+ Add more</button>
-          </div>
+      <div className="sheet checkout" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-head">
+          <div><h2>Checkout</h2><small className="muted">{shop.name}</small></div>
+          <button className="icon-btn" aria-label="Back to menu" onClick={onClose}><Icon name="x" /></button>
         </div>
-        {lines.map((l) => (
-          <div key={keyOf(l.item.id, l.variantId)} className="row" style={{ padding: "6px 0" }}>
+        <div className="co-body">
+          <div className="co-section">
+            {lines.map((l) => (
+              <div key={keyOf(l.item.id, l.variantId)} className="cart-line">
+                <div className="cl-name">{lineName(l)}<small>{money(unitPrice(l), currency)} each</small></div>
+                <Stepper qty={l.qty} label={l.item.name} variant="compact outline" onMinus={() => onChange(l.item, l.variantId, -1)} onPlus={() => onChange(l.item, l.variantId, 1)} />
+                <div className="cl-price">{money(unitPrice(l) * l.qty, currency)}</div>
+              </div>
+            ))}
+            <button className="btn small subtle" style={{ marginTop: 6, paddingLeft: 0 }} onClick={onClose}><Icon name="plus" size={16} /> Add more items</button>
+          </div>
+
+          {showChoice && (
+            <div className="choice-grid">
+              <button className={`choice ${fulfilment === "pickup" ? "on" : ""}`} onClick={() => onDraft({ fulfilment: "pickup" })}>
+                <Icon name="store" /><span><strong>Pickup</strong><small>Collect from the shop</small></span>
+              </button>
+              <button className={`choice ${fulfilment === "delivery" ? "on" : ""}`} disabled={!deliveryOn} onClick={() => onDraft({ fulfilment: "delivery" })}>
+                <Icon name="scooter" /><span><strong>Delivery</strong><small>{deliveryOn ? "To your address" : "Paused right now"}</small></span>
+              </button>
+            </div>
+          )}
+          {shop.deliveryPausedText && shop.deliveryEnabled && <div className="banner info" style={{ margin: 0 }}><Icon name="pause" />{shop.deliveryPausedText}.</div>}
+
+          <div className="co-section">
+            <h4><Icon name="users" size={14} /> Your details</h4>
+            <label htmlFor="f-name">Name</label>
+            <input id="f-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Anu" autoComplete="name" maxLength={80} />
+            {fieldError("name")}
+            <label htmlFor="f-phone">WhatsApp number</label>
+            <input id="f-phone" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={currency === "INR" ? "e.g. 98765 43210" : "e.g. 971 50 123 4567"} inputMode="tel" autoComplete="tel" />
+            {fieldError("phone")}
+            <p className="hint">Order updates come on WhatsApp.</p>
+          </div>
+
+          {fulfilment === "delivery" && deliveryOn && (
+            <div className="co-section">
+              <h4><Icon name="pin" size={14} /> Delivery address</h4>
+              <MapPicker value={point} onChange={pickPoint} shop={shopPoint} radiusKm={shop.deliveryRadiusKm} height={200} />
+              {outside && <div className="error"><Icon name="alert" />Sorry, we deliver only within {shop.deliveryRadiusKm} km. This spot is about {km} km away.{shop.pickupEnabled ? " Choose pickup or another address." : ""}</div>}
+              <label htmlFor="f-address">House / flat no., street, landmark</label>
+              <textarea id="f-address" value={address} onChange={(e) => { addressTouched.current = true; setAddress(e.target.value); }} placeholder="e.g. 12B, Rose Villa, near St. Mary's church" maxLength={300} />
+              {fieldError("address")}
+            </div>
+          )}
+
+          {(shop.upiEnabled || shop.cashEnabled) && (
             <div>
-              {lineName(l)}
-              <div className="muted" style={{ fontSize: ".85rem" }}>{l.qty} × {money(unitPrice(l), currency)} = {money(unitPrice(l) * l.qty, currency)}</div>
+              <div className="choice-grid">
+                {shop.upiEnabled && (
+                  <button className={`choice ${payment === "upi" ? "on" : ""}`} onClick={() => onDraft({ payment: "upi" })}>
+                    <Icon name="upi" /><span><strong>UPI</strong><small>GPay, PhonePe, Paytm</small></span>
+                  </button>
+                )}
+                {shop.cashEnabled && (
+                  <button className={`choice ${payment === "cash" ? "on" : ""}`} onClick={() => onDraft({ payment: "cash" })}>
+                    <Icon name="cash" /><span><strong>Cash</strong><small>{fulfilment === "delivery" ? "Pay on delivery" : "Pay at pickup"}</small></span>
+                  </button>
+                )}
+              </div>
+              {payment === "upi" && <p className="hint">You'll get a Pay button and QR code after placing the order. The money goes straight to the shop.</p>}
             </div>
-            <div style={{ flex: "0 0 auto" }}>
-              <Stepper qty={l.qty} label={l.item.name} onMinus={() => onChange(l.item, l.variantId, -1)} onPlus={() => onChange(l.item, l.variantId, 1)} />
-            </div>
+          )}
+
+          <div className="co-section">
+            <h4><Icon name="note" size={14} /> Note for the shop</h4>
+            <input id="f-note" value={note} onChange={(e) => onDraft({ note: e.target.value })} placeholder="Less spicy, extra sauce… (optional)" maxLength={300} aria-label="Note for the shop" />
+            <input className="hp" tabIndex={-1} autoComplete="off" aria-hidden="true" value={website} onChange={(e) => setWebsite(e.target.value)} name="website" />
           </div>
-        ))}
-        <div className="row" style={{ borderTop: "1px solid var(--line)", paddingTop: 10, marginTop: 6 }}>
-          <span>Items</span>
-          <span style={{ textAlign: "right" }}>{money(subtotal, currency)}</span>
+
+          <div className="co-section">
+            <h4><Icon name="receipt" size={14} /> Bill details</h4>
+            <div className="bill-row"><span>Item total</span><span className="tabular">{money(subtotal, currency)}</span></div>
+            {fulfilment === "delivery" && (
+              <div className="bill-row"><span>Delivery fee{km != null ? ` · ${km} km` : ""}</span><span className="tabular">{needPin ? "Set location" : fee ? money(fee, currency) : "Free"}</span></div>
+            )}
+            <div className="bill-row total"><span>To pay</span><span className="tabular">{money(total, currency)}</span></div>
+            {!outside && !needPin && !noWayToGetIt && (
+              <p className="eta-line"><Icon name="clock" size={16} />{fulfilment === "delivery" ? `Arrives in ${minutesRange(etaMinutes)}` : `Ready for pickup in ${minutesRange(etaMinutes)}`}{shop.busy ? " (busy right now)" : ""}</p>
+            )}
+          </div>
+
+          <label className="switch"><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember my details on this phone</label>
+          {shortBy > 0 && <div className="notice" style={{ margin: 0 }}><Icon name="info" />Minimum order is {money(shop.minOrder, currency)}. Add {money(shortBy, currency)} more.</div>}
+          {!shop.isOpen && <div className="notice" style={{ margin: 0 }}><Icon name="clock" />{shop.closedMessage ?? "The shop is closed right now"}. Your cart is saved – come back when they open.</div>}
+          {noWayToGetIt && <div className="notice" style={{ margin: 0 }}><Icon name="pause" />{shop.deliveryPausedText}. Your cart is saved – please try again a little later.</div>}
+          {needPin && <div className="notice" style={{ margin: 0 }}><Icon name="pin" />Set your delivery location on the map to see the fee and place the order.</div>}
+          {error && <div className="error" role="alert" style={{ margin: 0 }}><Icon name="alert" />{error}</div>}
         </div>
-        {fulfilment === "delivery" && (
-          <div className="row">
-            <span>Delivery fee{km != null ? <span className="muted"> · {km} km</span> : null}</span>
-            <span style={{ textAlign: "right" }}>{needPin ? "set location" : fee ? money(fee, currency) : "Free"}</span>
-          </div>
-        )}
-        <div className="row" style={{ fontWeight: 700 }}>
-          <span>Total</span>
-          <span style={{ textAlign: "right" }}>{money(total, currency)}</span>
+        <div className="co-footer">
+          <button className="btn block" disabled={hardBlock} onClick={submit}>
+            <span className="tabular">{money(total, currency)}<small style={{ display: "block", fontSize: ".72rem", fontWeight: 500, opacity: .85, textAlign: "left" }}>TOTAL</small></span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>{busy ? "Placing order…" : "Place order"} <Icon name="chevronRight" /></span>
+          </button>
+          <p className="hint center">{payment === "upi" ? "You'll pay on the next screen." : `Pay ${fulfilment === "delivery" ? "when it arrives" : "when you pick it up"}.`} Confirmation comes on WhatsApp.</p>
         </div>
-        {shortBy > 0 && <div className="notice">Minimum order is {money(shop.minOrder, currency)}. Add {money(shortBy, currency)} more.</div>}
-
-        <label htmlFor="f-name">Your name</label>
-        <input id="f-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Anu" autoComplete="name" maxLength={80} />
-        {fieldError("name")}
-        <label htmlFor="f-phone">WhatsApp number</label>
-        <input id="f-phone" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={currency === "INR" ? "e.g. 98765 43210" : "e.g. 971 50 123 4567"} inputMode="tel" autoComplete="tel" />
-        {fieldError("phone")}
-        <small className="muted">Order updates come on WhatsApp.</small>
-
-        {shop.pickupEnabled && shop.deliveryEnabled && <label>Pickup or delivery</label>}
-        {shop.pickupEnabled && shop.deliveryEnabled ? (
-          <div className="seg">
-            <button className={fulfilment === "pickup" ? "on" : ""} onClick={() => onDraft({ fulfilment: "pickup" })}>🏪 Pickup</button>
-            <button className={fulfilment === "delivery" ? "on" : ""} onClick={() => onDraft({ fulfilment: "delivery" })}>🛵 Delivery</button>
-          </div>
-        ) : (
-          <p className="muted" style={{ margin: "10px 0 0" }}>{shop.deliveryEnabled ? "🛵 Delivery only" : "🏪 Pickup only"}</p>
-        )}
-        {fulfilment === "delivery" && (
-          <>
-            <label>Delivery location {shop.needsLocation ? "" : "(optional, helps the delivery person)"}</label>
-            <MapPicker value={point} onChange={pickPoint} shop={shopPoint} radiusKm={shop.deliveryRadiusKm} height={220} />
-            {outside && <div className="error">Sorry, we deliver only within {shop.deliveryRadiusKm} km. This spot is about {km} km away.{shop.pickupEnabled ? " Choose pickup or another address." : ""}</div>}
-            <label htmlFor="f-address">Address details</label>
-            <textarea id="f-address" value={address} onChange={(e) => { addressTouched.current = true; setAddress(e.target.value); }} placeholder="House / flat no., street, landmark" maxLength={300} />
-            {fieldError("address")}
-          </>
-        )}
-        {!outside && !needPin && (
-          <p className="eta-line">⏱️ {fulfilment === "delivery" ? `Arrives in ${minutesRange(etaMinutes)}` : `Ready for pickup in ${minutesRange(etaMinutes)}`}</p>
-        )}
-
-        {(shop.upiEnabled || shop.cashEnabled) && (
-          <>
-            <label>Payment</label>
-            <div className="seg">
-              {shop.upiEnabled && <button className={payment === "upi" ? "on" : ""} onClick={() => onDraft({ payment: "upi" })}>📱 UPI</button>}
-              {shop.cashEnabled && (
-                <button className={payment === "cash" ? "on" : ""} onClick={() => onDraft({ payment: "cash" })}>
-                  💵 Cash {fulfilment === "delivery" ? "on delivery" : "at pickup"}
-                </button>
-              )}
-            </div>
-            {payment === "upi" && <small className="muted">After placing the order you'll get a Pay button and QR code (GPay, PhonePe, Paytm). The money goes straight to the shop.</small>}
-          </>
-        )}
-
-        <label htmlFor="f-note">Note for the shop (optional)</label>
-        <input id="f-note" value={note} onChange={(e) => onDraft({ note: e.target.value })} placeholder="Less spicy, extra sauce…" maxLength={300} />
-        <input className="hp" tabIndex={-1} autoComplete="off" aria-hidden="true" value={website} onChange={(e) => setWebsite(e.target.value)} name="website" />
-        <label className="switch" style={{ marginTop: 10 }}><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember my details on this phone</label>
-
-        {!shop.isOpen && <div className="notice">{shop.closedMessage ?? "The shop is closed right now"}. Your cart is saved – come back when they open.</div>}
-        {needPin && <div className="notice">Set your delivery location on the map to see the fee and place the order.</div>}
-        {error && <div className="error" role="alert">{error}</div>}
-        <div className="spacer" />
-        <button className="btn block" disabled={hardBlock} onClick={submit}>
-          {busy ? "Placing order…" : `Place order · ${money(total, currency)}`}
-        </button>
-        <p className="muted center" style={{ fontSize: ".8rem" }}>
-          {payment === "upi" ? "You'll pay on the next screen." : `Pay ${fulfilment === "delivery" ? "when it arrives" : "when you pick it up"}.`} Confirmation comes on WhatsApp.
-        </p>
       </div>
     </div>
   );

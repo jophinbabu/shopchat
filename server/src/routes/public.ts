@@ -7,10 +7,14 @@ import { applyShopRules, closedMessage, openNow, RuleError } from "../lib/shopRu
 import { events } from "../lib/events.js";
 import { hit } from "../lib/rateLimit.js";
 import { estimateArrival, isValidPoint, roadKm, type Vehicle } from "../lib/geo.js";
-import { needsLocation } from "../lib/shopRules.js";
+import { clockTime, effectivePrep, isBusy, isDeliveryPaused, needsLocation } from "../lib/shopRules.js";
+import { createHash, randomBytes } from "node:crypto";
+import { notifyOwnerCancelled } from "../lib/notify.js";
 import { notifyCustomerConfirmation, notifyOwnerNewOrder } from "../lib/notify.js";
 
 export const publicRouter = Router();
+const CANCEL_WINDOW_MS = 2 * 60_000; // customers can cancel for 2 minutes, while the shop hasn't accepted
+const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
 /** clientKey -> order code, kept 30 minutes (one server instance is enough for this). */
 const recentKeys = new Map<string, { code: string; at: number }>();
@@ -43,7 +47,10 @@ publicRouter.get("/shops/:slug/menu", async (req, res) => {
       lng: shop.lng,
       deliveryRadiusKm: shop.deliveryRadiusKm,
       feePerKm: shop.feePerKm,
-      prepMinutes: shop.prepMinutes,
+      prepMinutes: effectivePrep(shop),
+      busy: isBusy(shop) ? { extraMinutes: shop.busyExtraMinutes, until: shop.busyUntil } : null,
+      deliveryPausedUntil: isDeliveryPaused(shop) ? shop.deliveryPausedUntil : null,
+      deliveryPausedText: isDeliveryPaused(shop) ? `Delivery is paused until ${clockTime(shop.deliveryPausedUntil!, shop.timezone)}` : null,
       needsLocation: needsLocation(shop),
       upiEnabled: Boolean(shop.upiId) && shop.currency === "INR",
       cashEnabled: shop.cashEnabled,
@@ -142,6 +149,7 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
   if (paymentMethod === "upi" && !upiOk) return res.status(400).json({ error: "This shop doesn't take UPI online. Choose cash." });
   if (paymentMethod === "cash" && !shop.cashEnabled && upiOk) return res.status(400).json({ error: "This shop takes UPI only. Choose UPI." });
 
+  const cancelToken = randomBytes(16).toString("hex"); // only the customer's phone gets this
   let code = orderCode();
   while (await repo.codeExists(code)) code = orderCode();
 
@@ -155,6 +163,7 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
       address: body.fulfilment === "delivery" ? body.address : null,
       note: body.note || null,
       paymentMethod,
+      cancelTokenHash: sha256(cancelToken),
       lat: point?.lat ?? null,
       lng: point?.lng ?? null,
       distanceKm,
@@ -172,7 +181,7 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
   Promise.allSettled([notifyOwnerNewOrder(shop, order), notifyCustomerConfirmation(shop, order)]);
   events.emitOrder(shop.id, { type: "order.created", orderId: order.id, code: order.code });
 
-  res.status(201).json(publicOrder(order, shop));
+  res.status(201).json({ ...publicOrder(order, shop), cancelToken });
 });
 
 /** Order tracking page. Rate-limited: order codes are short, so nobody can scan through them. */
@@ -188,7 +197,8 @@ function publicOrder(
   shop: { name: string; slug: string; currency: string; upiId: string | null; prepMinutes: number; ownerPhone: string },
 ) {
   const rider = order.status === "out_for_delivery" && order.rider ? order.rider : null;
-  const eta = estimateArrival(order, shop.prepMinutes, (rider?.vehicleType as Vehicle) ?? "bike");
+  const eta = estimateArrival(order, "busyExtraMinutes" in shop ? effectivePrep(shop as any) : shop.prepMinutes, (rider?.vehicleType as Vehicle) ?? "bike");
+  const cancelDeadline = new Date(order.createdAt.getTime() + CANCEL_WINDOW_MS);
   return {
     code: order.code,
     status: order.status,
@@ -202,6 +212,8 @@ function publicOrder(
     fulfilment: order.fulfilment,
     createdAt: order.createdAt,
     distanceKm: order.distanceKm,
+    cancelledBy: order.cancelledBy,
+    canCancelUntil: order.status === "new" && cancelDeadline.getTime() > Date.now() ? cancelDeadline : null,
     hasLocation: order.lat != null,
     eta: eta ? { at: eta.at, minutes: eta.minutes } : null,
     rider: rider ? { name: rider.name, phone: rider.phone, vehicleType: rider.vehicleType, vehicleNumber: rider.vehicleNumber } : null,
@@ -229,5 +241,22 @@ publicRouter.post("/orders/:code/paid", async (req, res) => {
   if (order.paymentStatus === "paid") return res.json(publicOrder(order, order.shop));
   const updated = await repo.updateOrder(order.id, { paymentStatus: "claimed", paymentRef: ref, paymentMethod: "upi" });
   events.emitOrder(order.shopId, { type: "payment.claimed", orderId: order.id, code: order.code });
+  res.json(publicOrder({ ...updated, shop: order.shop } as any, order.shop));
+});
+
+/** Customer cancels their own order: only from the phone that placed it, only within 2 minutes, only before the shop accepts. */
+publicRouter.post("/orders/:code/cancel", async (req, res) => {
+  if (!hit(`cancel:${req.ip}`, 10, 10 * 60_000)) return res.status(429).json({ error: "Too many tries. Please wait a few minutes." });
+  const { token } = z.object({ token: z.string().regex(/^[a-f0-9]{32}$/) }).parse(req.body);
+  const order = await repo.getOrderByCode(req.params.code.toUpperCase());
+  if (!order || !order.cancelTokenHash || order.cancelTokenHash !== sha256(token)) return res.status(403).json({ error: "This order can only be cancelled from the phone that placed it." });
+  if (order.status === "cancelled") return res.json(publicOrder(order, order.shop));
+  if (order.status !== "new") return res.status(409).json({ error: "The shop has already accepted your order. Please call the shop to change it." });
+  if (Date.now() - order.createdAt.getTime() > CANCEL_WINDOW_MS + 15_000) {
+    return res.status(409).json({ error: "The 2-minute cancel time is over. Please call the shop." });
+  }
+  const updated = await repo.updateOrder(order.id, { status: "cancelled", cancelledBy: "customer" });
+  events.emitOrder(order.shopId, { type: "order.cancelled", orderId: order.id, code: order.code });
+  notifyOwnerCancelled(order.shop, updated).catch((e) => console.error(e));
   res.json(publicOrder({ ...updated, shop: order.shop } as any, order.shop));
 });

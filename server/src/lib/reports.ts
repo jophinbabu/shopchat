@@ -84,3 +84,74 @@ export function ordersCsv(orders: (OrderLike & { code: string; customerName: str
   };
   return "﻿" + [head, ...rows].map((r) => r.map(esc).join(",")).join("\r\n");
 }
+
+// ---------- weekly / monthly reports ----------
+export type Period = "week" | "month";
+
+/** Add days to a "YYYY-MM-DD" string (calendar math, no time zones). */
+export function addDays(date: string, n: number): string {
+  const [y, m, d] = date.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+/** Local calendar range for a week (Mon–Sun) or month containing `date`, shifted by `offset` periods. `end` is exclusive. */
+export function periodRange(period: Period, date: string, offset = 0): { start: string; end: string; label: string } {
+  const [y, m, d] = date.split("-").map(Number);
+  if (period === "week") {
+    const dow = (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7; // Monday = 0
+    const start = addDays(date, -dow + offset * 7);
+    const end = addDays(start, 7);
+    const f = (s: string) => new Date(s + "T00:00:00Z").toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+    return { start, end, label: `${f(start)} – ${f(addDays(end, -1))}` };
+  }
+  const first = new Date(Date.UTC(y, m - 1 + offset, 1));
+  const next = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 1));
+  return {
+    start: first.toISOString().slice(0, 10),
+    end: next.toISOString().slice(0, 10),
+    label: first.toLocaleDateString("en-IN", { month: "long", year: "numeric", timeZone: "UTC" }),
+  };
+}
+
+type ReportOrder = OrderLike & { customerPhone: string; paymentMethod?: string };
+
+/** Sales report for a period, compared with the previous period. `returning` = phones that ordered before the period started. */
+export function periodReport(
+  orders: ReportOrder[], previous: ReportOrder[], range: { start: string; end: string; label: string },
+  timezone: string, returning: Set<string>,
+) {
+  const cur = summarize(orders, timezone);
+  const prev = summarize(previous, timezone);
+  const valid = orders.filter((o) => o.status !== "cancelled");
+  const days: { date: string; orders: number; revenue: number }[] = [];
+  for (let dte = range.start; dte < range.end; dte = addDays(dte, 1)) days.push({ date: dte, orders: 0, revenue: 0 });
+  const idx = new Map(days.map((x, i) => [x.date, i]));
+  for (const o of valid) {
+    const i = idx.get(localDate(o.createdAt, timezone));
+    if (i != null) { days[i].orders += 1; days[i].revenue = round(days[i].revenue + o.total); }
+  }
+  const phones = new Set(valid.map((o) => o.customerPhone));
+  const ret = [...phones].filter((p) => returning.has(p)).length;
+  const change = (a: number, b: number) => (b === 0 ? (a === 0 ? 0 : null) : round(((a - b) / b) * 100));
+  const busiest = days.reduce<(typeof days)[number] | null>((best, x) => (x.revenue > (best?.revenue ?? 0) ? x : best), null);
+  const upi = round(valid.filter((o) => o.paymentMethod === "upi").reduce((s, o) => s + o.total, 0));
+  return {
+    ...range,
+    revenue: cur.revenue, orders: cur.orders, average: cur.average, cancelled: cur.cancelled,
+    delivery: cur.delivery, pickup: cur.pickup,
+    upi, cash: round(cur.revenue - upi),
+    customers: phones.size, newCustomers: phones.size - ret, returningCustomers: ret,
+    previous: { revenue: prev.revenue, orders: prev.orders, average: prev.average },
+    change: { revenue: change(cur.revenue, prev.revenue), orders: change(cur.orders, prev.orders), average: change(cur.average, prev.average) },
+    days, busiestDay: busiest,
+    topItems: (() => {
+      const m = new Map<string, { qty: number; revenue: number }>();
+      for (const o of valid) for (const i of o.items) {
+        const c = m.get(i.name) ?? { qty: 0, revenue: 0 };
+        c.qty += i.qty; c.revenue = round(c.revenue + i.qty * i.unitPrice); m.set(i.name, c);
+      }
+      return [...m.entries()].map(([name, v]) => ({ name, ...v })).sort((a, b) => b.revenue - a.revenue).slice(0, 10);
+    })(),
+    byHour: cur.byHour,
+  };
+}

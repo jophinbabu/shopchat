@@ -69,7 +69,15 @@ export const needsLocation = (shop: Pick<ShopRules, "lat" | "lng" | "deliveryRad
 export class RuleError extends Error {}
 
 /** Checks fulfilment and minimum order, then returns the fee and total. */
-export function applyShopRules(shop: ShopRules, fulfilment: string, subtotal: number, distanceKm: number | null = null) {
+export function applyShopRules(
+  shop: ShopRules & { deliveryPausedUntil?: Date | null },
+  fulfilment: string,
+  subtotal: number,
+  distanceKm: number | null = null,
+) {
+  if (fulfilment === "delivery" && shop.deliveryPausedUntil && shop.deliveryPausedUntil.getTime() > Date.now()) {
+    throw new RuleError(`Delivery is paused until ${clockTime(shop.deliveryPausedUntil, shop.timezone)}. ${shop.pickupEnabled ? "Choose pickup or try again later." : "Please try again later."}`);
+  }
   if (fulfilment === "delivery" && !shop.deliveryEnabled) throw new RuleError("This shop does not deliver. Choose pickup.");
   if (fulfilment === "pickup" && !shop.pickupEnabled) throw new RuleError("This shop does not offer pickup. Choose delivery.");
   if (shop.minOrder > 0 && subtotal < shop.minOrder) {
@@ -86,3 +94,19 @@ export function applyShopRules(shop: ShopRules, fulfilment: string, subtotal: nu
 }
 
 export const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// ---------- busy mode & paused delivery ----------
+export interface BusyState {
+  prepMinutes: number;
+  busyExtraMinutes: number;
+  busyUntil: Date | null;
+  deliveryPausedUntil: Date | null;
+  timezone: string;
+}
+
+export const isBusy = (s: BusyState, now = new Date()) => s.busyExtraMinutes > 0 && !!s.busyUntil && s.busyUntil.getTime() > now.getTime();
+export const isDeliveryPaused = (s: BusyState, now = new Date()) => !!s.deliveryPausedUntil && s.deliveryPausedUntil.getTime() > now.getTime();
+/** Prep time customers see right now (normal + busy extra). */
+export const effectivePrep = (s: BusyState, now = new Date()) => s.prepMinutes + (isBusy(s, now) ? s.busyExtraMinutes : 0);
+export const clockTime = (d: Date, timezone: string) =>
+  d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: timezone || "Asia/Kolkata" });

@@ -13,7 +13,7 @@ import { requireAdmin } from "./auth.js";
 import { UPI_ID } from "../lib/upi.js";
 import { notifyPayment } from "../lib/notify.js";
 import { VEHICLES } from "../lib/geo.js";
-import { dayRange, localDate, ordersCsv, summarize } from "../lib/reports.js";
+import { dayRange, localDate, ordersCsv, periodRange, periodReport, summarize } from "../lib/reports.js";
 import { createMissingTemplates, templateStatuses } from "../lib/templates.js";
 
 /**
@@ -200,7 +200,7 @@ adminRouter.patch("/orders/:id", async (req, res) => {
     extra.riderId = riderId ?? null;
     extra.outForDeliveryAt = new Date();
   }
-  const order = await repo.updateOrder(existing.id, { ...body, ...extra });
+  const order = await repo.updateOrder(existing.id, { ...body, ...extra, ...(body.status === "cancelled" && existing.status !== "cancelled" ? { cancelledBy: "shop" } : {}) });
   // UPI check: owner confirms (or rejects) the payment the customer claimed
   if (body.paymentStatus && existing.paymentMethod === "upi" && body.paymentStatus !== existing.paymentStatus) {
     if (body.paymentStatus === "paid") notifyPayment(shop, order, true).catch((e) => console.error(e));
@@ -290,6 +290,36 @@ adminRouter.get("/summary", async (req, res) => {
   const { from, to } = dayRange(date, shop.timezone);
   const orders = await repo.ordersBetween(shop.id, from, to);
   res.json({ date, ...summarize(orders, shop.timezone) });
+});
+
+adminRouter.get("/report", async (req, res) => {
+  const shop = await currentShop();
+  const q = z.object({ period: z.enum(["week", "month"]).default("week"), offset: z.coerce.number().int().min(-36).max(0).default(0) }).parse(req.query);
+  const today = localDate(new Date(), shop.timezone);
+  const range = periodRange(q.period, today, q.offset);
+  const prevRange = periodRange(q.period, today, q.offset - 1);
+  const from = dayRange(range.start, shop.timezone).from, to = dayRange(range.end, shop.timezone).from;
+  const [orders, previous] = await Promise.all([
+    repo.ordersBetween(shop.id, from, to),
+    repo.ordersBetween(shop.id, dayRange(prevRange.start, shop.timezone).from, from),
+  ]);
+  const returning = await repo.phonesSeenBefore(shop.id, [...new Set(orders.map((o) => o.customerPhone))], from);
+  res.json({ period: q.period, offset: q.offset, ...periodReport(orders, previous, range, shop.timezone, returning) });
+});
+
+// ---------- busy mode ----------
+adminRouter.put("/busy", async (req, res) => {
+  const shop = await currentShop();
+  const q = z.object({ extraMinutes: z.number().int().min(0).max(120), forMinutes: z.number().int().min(15).max(480).default(120) }).parse(req.body);
+  const updated = await repo.updateShop(shop.id, q.extraMinutes
+    ? { busyExtraMinutes: q.extraMinutes, busyUntil: new Date(Date.now() + q.forMinutes * 60_000) }
+    : { busyExtraMinutes: 0, busyUntil: null });
+  res.json(updated);
+});
+adminRouter.put("/delivery-pause", async (req, res) => {
+  const shop = await currentShop();
+  const q = z.object({ forMinutes: z.number().int().min(15).max(720).nullable() }).parse(req.body);
+  res.json(await repo.updateShop(shop.id, { deliveryPausedUntil: q.forMinutes ? new Date(Date.now() + q.forMinutes * 60_000) : null }));
 });
 
 adminRouter.get("/orders.csv", async (req, res) => {

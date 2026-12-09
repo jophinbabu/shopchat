@@ -32,6 +32,10 @@ export const shops = sqliteTable("shops", {
   deliveryRadiusKm: real("delivery_radius_km"), // empty = no limit
   feePerKm: real("fee_per_km").notNull().default(0), // added on top of deliveryFee
   prepMinutes: integer("prep_minutes").notNull().default(15), // typical time to prepare an order
+  // Busy mode: extra prep time until a moment; delivery can be paused until a moment
+  busyExtraMinutes: integer("busy_extra_minutes").notNull().default(0),
+  busyUntil: integer("busy_until", { mode: "timestamp_ms" }),
+  deliveryPausedUntil: integer("delivery_paused_until", { mode: "timestamp_ms" }),
   // Branding on the store page
   logoUrl: text("logo_url"),
   themeColor: text("theme_color").notNull().default("#075e54"),
@@ -92,6 +96,8 @@ export const orders = sqliteTable(
     paymentStatus: text("payment_status").notNull().default("unpaid"), // unpaid | claimed (customer says paid) | paid
     paymentMethod: text("payment_method").notNull().default("cash"), // cash | upi
     paymentRef: text("payment_ref"), // UPI reference (UTR) the customer typed
+    cancelTokenHash: text("cancel_token_hash"), // lets the customer's own phone cancel within 2 minutes
+    cancelledBy: text("cancelled_by"), // shop | customer
     subtotal: real("subtotal").notNull().default(0), // items only
     deliveryFee: real("delivery_fee").notNull().default(0),
     total: real("total").notNull(), // subtotal + delivery fee

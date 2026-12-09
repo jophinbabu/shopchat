@@ -58,6 +58,7 @@ export interface MyOrder {
   address?: string | null;
   note?: string | null;
   fulfilment?: string;
+  cancelToken?: string; // lets this phone cancel within 2 minutes
 }
 const ORDERS_KEY = "shopchat_orders";
 export function myOrders(): MyOrder[] {

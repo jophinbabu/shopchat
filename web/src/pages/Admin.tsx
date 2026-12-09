@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { admin, auth, money, type AdminItem, type AdminOrder, type DraftItem, type Shop } from "../api";
-import { Categories, Customers, Delivery, Login, Poster, RiderPicker, Today, WhatsAppTemplates, printSlip } from "./AdminExtras";
+import { Categories, Customers, Delivery, Login, Poster, Reports, RiderPicker, WhatsAppTemplates, printSlip } from "./AdminExtras";
 import MapPicker from "../components/MapPicker";
-import { VEHICLE_ICON, directionsUrl } from "../geo";
+import Icon, { type IconName } from "../components/Icon";
+import { directionsUrl } from "../geo";
 import type { Rider } from "../api";
 
 const TOKEN_KEY = "shopchat_admin_token";
-type Tab = "orders" | "delivery" | "today" | "items" | "categories" | "customers" | "poster" | "import" | "settings";
+type Tab = "orders" | "delivery" | "reports" | "items" | "categories" | "customers" | "poster" | "import" | "settings";
+const NAV: { group: string; tabs: { id: Tab; label: string; icon: IconName }[] }[] = [
+  { group: "Operate", tabs: [{ id: "orders", label: "Orders", icon: "receipt" }, { id: "delivery", label: "Delivery staff", icon: "scooter" }, { id: "reports", label: "Reports", icon: "chart" }] },
+  { group: "Menu", tabs: [{ id: "items", label: "Items", icon: "box" }, { id: "categories", label: "Categories", icon: "tag" }, { id: "import", label: "Import from photo", icon: "camera" }] },
+  { group: "Grow", tabs: [{ id: "customers", label: "Customers", icon: "users" }, { id: "poster", label: "QR poster", icon: "qr" }] },
+  { group: "Shop", tabs: [{ id: "settings", label: "Settings", icon: "settings" }] },
+];
+const TITLES: Record<Tab, string> = { orders: "Orders", delivery: "Delivery staff", reports: "Reports", items: "Items", categories: "Categories", customers: "Customers", poster: "QR poster", import: "Import menu from a photo", settings: "Settings" };
 
 export default function Admin() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
@@ -15,11 +23,12 @@ export default function Admin() {
   const [error, setError] = useState("");
   const [unseen, setUnseen] = useState(0);
   const [toast, setToast] = useState("");
+  const [busyOpen, setBusyOpen] = useState(false);
   const client = useMemo(() => admin(token), [token]);
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const onNewOrder = useCallback((code: string, text?: string) => {
-    setToast(text ?? `🛒 New order #${code}`);
+    setToast(text ?? `New order #${code}`);
     window.setTimeout(() => setToast(""), 8000);
     if (tabRef.current !== "orders") setUnseen((n) => n + 1);
   }, []);
@@ -33,40 +42,120 @@ export default function Admin() {
       .catch((e) => { setShop(null); setError(e.message); });
   }, [client, token]);
 
+  // busy / paused modes end on their own: refresh the header when they expire
+  const now = useNow(30_000);
   if (!shop) return <Login error={error} onLogin={setToken} />;
+  const busyLeft = shop.busyExtraMinutes > 0 && shop.busyUntil && new Date(shop.busyUntil).getTime() > now ? new Date(shop.busyUntil) : null;
+  const pausedUntil = shop.deliveryPausedUntil && new Date(shop.deliveryPausedUntil).getTime() > now ? new Date(shop.deliveryPausedUntil) : null;
+  const theme = { ["--brand" as string]: shop.themeColor || undefined } as React.CSSProperties;
+  const logout = () => { auth.logout(token); localStorage.removeItem(TOKEN_KEY); setToken(""); setShop(null); };
+  const navButton = (t: { id: Tab; label: string; icon: IconName }) => (
+    <button key={t.id} className={`nav-item ${tab === t.id ? "active" : ""}`} onClick={() => setTab(t.id)}>
+      <Icon name={t.icon} />{t.label}{t.id === "orders" && unseen > 0 && <span className="nav-badge">{unseen}</span>}
+    </button>
+  );
 
   return (
-    <>
-      <header className="topbar no-print">
-        <div>
-          <h1>{shop.name} · Dashboard</h1>
-          <small>{shop.isOpen ? "🟢 Taking orders" : "🔴 Closed"} · store link: {location.origin}/s/{shop.slug}</small>
+    <div className="app-shell" style={theme}>
+      <aside className="sidebar no-print">
+        <div className="brand">
+          {shop.logoUrl ? <img src={shop.logoUrl} alt="" style={{ width: 32, height: 32, borderRadius: 9, objectFit: "cover" }} /> : <span className="brand-mark">{shop.name.slice(0, 1)}</span>}
+          <div style={{ minWidth: 0 }}><strong>{shop.name}</strong><small>ShopChat</small></div>
         </div>
-        <button className="btn small light no-print" onClick={() => { auth.logout(token); localStorage.removeItem(TOKEN_KEY); setToken(""); setShop(null); }}>Log out</button>
-      </header>
-      <div className="page wide">
-        <div className="tabs no-print" style={{ top: 64 }}>
-          {(["orders", "delivery", "today", "items", "categories", "customers", "poster", "import", "settings"] as Tab[]).map((t) => (
-            <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-              {{ orders: `🧾 Orders${unseen ? ` (${unseen} new)` : ""}`, delivery: "🛵 Delivery", today: "📊 Today", items: "📦 Items", categories: "🗂️ Categories", customers: "👥 Customers", poster: "🔳 QR poster", import: "📷 Import menu (AI)", settings: "⚙️ Settings" }[t]}
+        {NAV.map((g) => (
+          <div key={g.group}>
+            <div className="nav-group">{g.group}</div>
+            {g.tabs.map(navButton)}
+          </div>
+        ))}
+        <div className="nav-foot">
+          <a className="nav-item" href={`/s/${shop.slug}`} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}><Icon name="external" />View store</a>
+          <button className="nav-item" onClick={logout}><Icon name="logout" />Log out</button>
+        </div>
+      </aside>
+      <div className="main">
+        <nav className="mobile-nav no-print">{NAV.flatMap((g) => g.tabs).map(navButton)}</nav>
+        <header className="app-header no-print">
+          <div>
+            <h1>{TITLES[tab]}</h1>
+            <div className="sub"><Icon name="store" size={14} />{shop.name} · <a href={`/s/${shop.slug}`} target="_blank" rel="noreferrer">{location.host}/s/{shop.slug}</a></div>
+          </div>
+          <div className="actions">
+            {busyLeft && <span className="busy-pill"><Icon name="zap" size={14} />+{shop.busyExtraMinutes} min · until {clock(busyLeft)}</span>}
+            {pausedUntil && <span className="busy-pill"><Icon name="pause" size={14} />Delivery paused · until {clock(pausedUntil)}</span>}
+            <button className="btn small light" onClick={() => setBusyOpen(true)}><Icon name="zap" size={16} />Busy mode</button>
+            <button className={`status-toggle ${shop.isOpen ? "open" : "closed"}`} title={shop.isOpen ? "Click to stop taking orders" : "Click to start taking orders"}
+              onClick={async () => {
+                if (shop.isOpen && !confirm("Stop taking orders now? Customers will see the shop as closed.")) return;
+                try { setShop(await client.updateShop({ isOpen: !shop.isOpen })); } catch (e: any) { setToast(e.message); }
+              }}>
+              <i className={`open-dot ${shop.isOpen ? "" : "closed"}`} />{shop.isOpen ? "Accepting orders" : "Closed"}
             </button>
-          ))}
-        </div>
-        {/* Orders stays mounted so alerts keep working while another tab is open */}
-        <div style={{ display: tab === "orders" ? "block" : "none" }}>
-          <Orders client={client} token={token} shop={shop} onNewOrder={onNewOrder} />
-        </div>
-        {tab === "delivery" && <Delivery client={client} />}
-        {tab === "today" && <Today client={client} currency={shop.currency} />}
-        {tab === "items" && <Items client={client} currency={shop.currency} />}
-        {tab === "categories" && <Categories client={client} />}
-        {tab === "customers" && <Customers client={client} currency={shop.currency} />}
-        {tab === "poster" && <Poster shop={shop} />}
-        {toast && <div className="toast" onClick={() => { setTab("orders"); setToast(""); }}>{toast}</div>}
-        {tab === "import" && <ImportMenu client={client} onDone={() => setTab("items")} />}
-        {tab === "settings" && <Settings client={client} shop={shop} onSaved={setShop} />}
+            <button className="icon-btn mobile-only" title="Log out" aria-label="Log out" onClick={logout}><Icon name="logout" /></button>
+          </div>
+        </header>
+        <main className="content">
+          {/* Orders stays mounted so alerts keep working while another tab is open */}
+          <div style={{ display: tab === "orders" ? "block" : "none" }}>
+            <Orders client={client} token={token} shop={shop} onNewOrder={onNewOrder} />
+          </div>
+          {tab === "delivery" && <Delivery client={client} />}
+          {tab === "reports" && <Reports client={client} currency={shop.currency} />}
+          {tab === "items" && <Items client={client} currency={shop.currency} />}
+          {tab === "categories" && <Categories client={client} />}
+          {tab === "customers" && <Customers client={client} currency={shop.currency} />}
+          {tab === "poster" && <Poster shop={shop} />}
+          {tab === "import" && <ImportMenu client={client} onDone={() => setTab("items")} />}
+          {tab === "settings" && <Settings client={client} shop={shop} onSaved={setShop} />}
+        </main>
       </div>
-    </>
+      {toast && <div className="toast" onClick={() => { setTab("orders"); setToast(""); }}><Icon name="bell" />{toast}</div>}
+      {busyOpen && <BusyMenu client={client} shop={shop} busyLeft={busyLeft} pausedUntil={pausedUntil} onSaved={setShop} onClose={() => setBusyOpen(false)} />}
+    </div>
+  );
+}
+
+const clock = (d: Date) => d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+function useNow(every: number) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), every); return () => clearInterval(t); }, [every]);
+  return now;
+}
+
+/** One-tap busy controls: add prep time for a while, or pause delivery for an hour. */
+function BusyMenu({ client, shop, busyLeft, pausedUntil, onSaved, onClose }: {
+  client: Client; shop: Shop; busyLeft: Date | null; pausedUntil: Date | null; onSaved: (s: Shop) => void; onClose: () => void;
+}) {
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function run(fn: () => Promise<Shop>) {
+    setSaving(true); setError("");
+    try { onSaved(await fn()); onClose(); } catch (e: any) { setError(e.message); } finally { setSaving(false); }
+  }
+  const opt = (on: boolean, icon: IconName, title: string, sub: string, fn: () => Promise<Shop>) => (
+    <button className={`opt ${on ? "on" : ""}`} disabled={saving} onClick={() => run(fn)}>
+      <span className="o-icon"><Icon name={icon} /></span><span style={{ flex: 1 }}><strong>{title}</strong><small>{sub}</small></span>{on && <Icon name="check" />}
+    </button>
+  );
+  return (
+    <div className="sheet-bg" onClick={onClose}>
+      <div className="sheet busy-menu" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-head"><h2>Busy mode</h2><button className="icon-btn" aria-label="Close" onClick={onClose}><Icon name="x" /></button></div>
+        <p className="muted" style={{ marginTop: 0 }}>Customers see a "busy" notice and a later ready time. It switches off by itself after 2 hours.</p>
+        <h4>Kitchen is busy</h4>
+        {[15, 30, 45].map((m) => opt(busyLeft != null && shop.busyExtraMinutes === m, "zap", `We're busy – add ${m} min`, `Ready time becomes about ${shop.prepMinutes + m} min`, () => client.setBusy(m, 120)))}
+        {busyLeft && opt(false, "check", "Back to normal", `Prep time ${shop.prepMinutes} min`, () => client.setBusy(0))}
+        {shop.deliveryEnabled && (
+          <>
+            <h4>Delivery</h4>
+            {opt(false, "pause", "Pause delivery for 1 hour", shop.pickupEnabled ? "Pickup orders still come in" : "No orders can be placed meanwhile", () => client.pauseDelivery(60))}
+            {opt(false, "pause", "Pause delivery for 2 hours", "Useful when your rider is out", () => client.pauseDelivery(120))}
+            {pausedUntil && opt(false, "scooter", "Resume delivery now", `Paused until ${clock(pausedUntil)}`, () => client.pauseDelivery(null))}
+          </>
+        )}
+        {error && <div className="error"><Icon name="alert" />{error}</div>}
+      </div>
+    </div>
   );
 }
 
@@ -77,13 +166,14 @@ const NEXT: Record<string, { status: string; label: string }[]> = {
   new: [{ status: "accepted", label: "Accept" }, { status: "cancelled", label: "Reject" }],
   accepted: [{ status: "ready", label: "Mark ready" }, { status: "cancelled", label: "Cancel" }],
   ready: [{ status: "completed", label: "Complete" }],
-  out_for_delivery: [{ status: "completed", label: "✅ Delivered" }],
+  out_for_delivery: [{ status: "completed", label: "Delivered" }],
   completed: [],
   cancelled: [],
 };
 /** Delivery orders go ready -> out for delivery -> delivered. */
 const nextActions = (o: AdminOrder) =>
-  o.fulfilment === "delivery" && o.status === "ready" ? [{ status: "out_for_delivery", label: "🛵 Out for delivery" }] : NEXT[o.status] ?? [];
+  o.fulfilment === "delivery" && o.status === "ready" ? [{ status: "out_for_delivery", label: "Send out" }] : NEXT[o.status] ?? [];
+const STATUS_LABEL: Record<string, string> = { new: "New", accepted: "Preparing", ready: "Ready", out_for_delivery: "On the way", completed: "Completed", cancelled: "Cancelled" };
 const STATUS_BADGE: Record<string, string> = { new: "blue", accepted: "amber", ready: "green", out_for_delivery: "purple", completed: "", cancelled: "red" };
 const OPEN = ["new", "accepted", "ready", "out_for_delivery"];
 
@@ -140,12 +230,17 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
       const e = JSON.parse((msg as MessageEvent).data) as { type: string; code: string };
       load();
       if (e.type === "payment.claimed") {
-        newOrderRef.current(e.code, `💰 #${e.code}: customer says paid by UPI – check your UPI app`);
+        newOrderRef.current(e.code, `#${e.code}: customer says paid by UPI – check your UPI app`);
+        if (alertsRef.current) beep();
+        return;
+      }
+      if (e.type === "order.cancelled") {
+        newOrderRef.current(e.code, `Order #${e.code} was cancelled by the customer`);
         if (alertsRef.current) beep();
         return;
       }
       if (e.type !== "order.created") return;
-      flashTitle(`🛒 New order #${e.code}`);
+      flashTitle(`New order #${e.code}`);
       newOrderRef.current(e.code);
       if (alertsRef.current) {
         beep();
@@ -184,83 +279,112 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
 
   const shown = orders.filter((o) => filter === "all" || OPEN.includes(o.status));
   const today = orders.filter((o) => new Date(o.createdAt).toDateString() === new Date().toDateString() && o.status !== "cancelled");
+  const claimed = orders.filter((o) => o.paymentStatus === "claimed").length;
+  const openCount = orders.filter((o) => OPEN.includes(o.status)).length;
 
   return (
     <>
-      <div className="toolbar">
-        <div className="seg" style={{ maxWidth: 280 }}>
-          <button className={filter === "open" ? "on" : ""} onClick={() => setFilter("open")}>Open</button>
-          <button className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")}>All</button>
-        </div>
-        <button className={`btn small ${alertsOn ? "" : "light"}`} onClick={enableAlerts} title="Sound + pop-up when a new order arrives">
-          {alertsOn ? "🔔 Alerts on" : "🔕 Turn on alerts"}
-        </button>
-        <span className="muted" title={live ? "New orders appear instantly" : "Reconnecting… (checking every 30 s)"}>
-          {live ? "🟢 Live" : "🟠 Reconnecting"}
-        </span>
-        {orders.some((o) => o.paymentStatus === "claimed") && (
-          <span className="badge amber">💰 {orders.filter((o) => o.paymentStatus === "claimed").length} payment(s) to check</span>
-        )}
-        <span className="muted">Today: {today.length} orders · {money(today.reduce((s, o) => s + o.total, 0), currency)}</span>
-        <button className="btn small light" onClick={load}>Refresh</button>
+      <div className="stats">
+        <div className="stat"><span>Open orders</span><strong>{openCount}</strong></div>
+        <div className="stat"><span>Today's orders</span><strong>{today.length}</strong></div>
+        <div className="stat"><span>Today's sales</span><strong>{money(today.reduce((s, o) => s + o.total, 0), currency)}</strong></div>
+        <div className="stat"><span>Payments to check</span><strong style={{ color: claimed ? "var(--warn)" : undefined }}>{claimed}</strong></div>
       </div>
-      {error && <div className="error">{error}</div>}
-      {shown.length === 0 && <p className="muted">No {filter === "open" ? "open " : ""}orders yet. Share your store link on WhatsApp to get the first one!</p>}
+      <div className="toolbar">
+        <div className="seg pills">
+          <button className={filter === "open" ? "on" : ""} onClick={() => setFilter("open")}>Open · {openCount}</button>
+          <button className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")}>All orders</button>
+        </div>
+        <span className="grow" />
+        <span className={`live ${live ? "" : "off"}`} title={live ? "New orders appear instantly" : "Reconnecting… (checking every 30 s)"}><i />{live ? "Live" : "Reconnecting"}</span>
+        <button className={`btn small ${alertsOn ? "" : "light"}`} onClick={enableAlerts} title="Sound + pop-up when a new order arrives">
+          <Icon name={alertsOn ? "bell" : "bellOff"} size={16} />{alertsOn ? "Sound on" : "Turn on sound"}
+        </button>
+        <button className="btn small light" onClick={load}><Icon name="refresh" size={16} />Refresh</button>
+      </div>
+      {error && <div className="error"><Icon name="alert" />{error}</div>}
+      {shown.length === 0 && (
+        <div className="card empty">
+          <Icon name="receipt" size={32} />
+          <strong>No {filter === "open" ? "open " : ""}orders right now</strong>
+          New orders appear here instantly. Share your store link on WhatsApp to get the next one.
+        </div>
+      )}
       <div className="grid">
-        {shown.map((o) => (
-          <div key={o.id} className="card order-card" style={o.status === "new" ? { borderColor: "var(--brand)", borderWidth: 2 } : {}}>
-            <div className="row">
-              <h3>#{o.code}</h3>
-              <div style={{ textAlign: "right" }}><span className={`badge ${STATUS_BADGE[o.status]}`}>{o.status === "out_for_delivery" ? "on the way" : o.status}</span></div>
-            </div>
-            <div className="muted" style={{ fontSize: ".85rem" }}>
-              {o.customerName} · <a href={`https://wa.me/${o.customerPhone}`} target="_blank">+{o.customerPhone}</a> · {new Date(o.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-            </div>
-            <ul>{o.items.map((i) => <li key={i.id}>{i.qty} × {i.name}</li>)}</ul>
-            <div><strong>{money(o.total, currency)}</strong>{o.deliveryFee > 0 ? <span className="muted"> (incl. {money(o.deliveryFee, currency)} delivery)</span> : null} · {o.fulfilment === "delivery" ? `🛵 ${o.address}` : "🏪 Pickup"}</div>
-            {o.fulfilment === "delivery" && (
-              <div className="muted" style={{ fontSize: ".85rem", marginTop: 4 }}>
-                {o.lat != null && o.lng != null ? (
-                  <>📍 {o.distanceKm != null ? `${o.distanceKm} km away · ` : ""}<a href={directionsUrl({ lat: o.lat, lng: o.lng }, shopPoint)} target="_blank" rel="noreferrer">Directions in Google Maps</a></>
-                ) : "📍 No map location – ask the customer to send their location on WhatsApp"}
-                {o.rider && <> · {VEHICLE_ICON[o.rider.vehicleType] ?? "🛵"} {o.rider.name}{o.rider.vehicleNumber ? ` (${o.rider.vehicleNumber})` : ""}</>}
+        {shown.map((o) => {
+          const badge = o.status === "cancelled" && o.cancelledBy === "customer" ? "Cancelled by customer" : STATUS_LABEL[o.status] ?? o.status;
+          return (
+            <div key={o.id} className={`card order-card ${o.status === "new" ? "is-new" : ""}`}>
+              <div className="oc-head">
+                <h3>#{o.code}</h3>
+                <span className="time">{new Date(o.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}{new Date(o.createdAt).toDateString() !== new Date().toDateString() ? ` · ${new Date(o.createdAt).toLocaleDateString([], { day: "numeric", month: "short" })}` : ""}</span>
+                <span className={`badge dot ${STATUS_BADGE[o.status]}`}>{badge}</span>
               </div>
-            )}
-            <div className="muted" style={{ fontSize: ".85rem", marginTop: 4 }}>
-              {o.paymentMethod === "upi" ? "📱 UPI" : `💵 Cash ${o.fulfilment === "delivery" ? "on delivery" : "at pickup"}`} ·{" "}
-              {o.paymentStatus === "paid" ? "paid ✅" : o.paymentStatus === "claimed" ? "customer says paid" : "not paid yet"}
-            </div>
-            {o.paymentStatus === "claimed" && (
-              <div className="pay-check">
-                💰 Check your UPI app for <strong>{money(o.total, currency)}</strong> with reference <strong>{o.paymentRef}</strong>, then confirm.
+              <div className="oc-cust">
+                <strong>{o.customerName}</strong>
+                <a href={`https://wa.me/${o.customerPhone}`} target="_blank" rel="noreferrer"><Icon name="message" size={14} />+{o.customerPhone}</a>
               </div>
-            )}
-            {o.note && <div className="notice" style={{ margin: "8px 0 0" }}>📝 {o.note}</div>}
-            <div className="toolbar" style={{ marginBottom: 0 }}>
-              {nextActions(o).map((n) => (
-                <button key={n.status} className={`btn small ${n.status === "cancelled" ? "danger" : ""}`}
-                  onClick={() => {
-                    if (n.status !== "out_for_delivery") return update(o.id, { status: n.status });
-                    client.riders().then(setRiders).catch(() => {}); // pick up staff added since the page loaded
-                    setDispatching(o);
-                  }}>
-                  {n.label}
-                </button>
-              ))}
-              <button className="btn small light" onClick={() => printSlip(o, shop, shopPoint)} title="Print order slip">🖨️ Print</button>
-              {o.paymentStatus === "claimed" ? (
-                <>
-                  <button className="btn small" onClick={() => update(o.id, { paymentStatus: "paid" })}>✅ Confirm {money(o.total, currency)} received</button>
-                  <button className="btn small danger" onClick={() => { if (confirm("Tell the customer the payment was not found?")) update(o.id, { paymentStatus: "unpaid" }); }}>Not received</button>
-                </>
-              ) : (
-                <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
-                  {o.paymentStatus === "paid" ? "✅ Paid" : "Mark paid"}
-                </button>
+              <ul className="oc-items">
+                {o.items.map((i) => <li key={i.id}><span><b>{i.qty}×</b>{i.name}</span><span className="muted tabular">{money(i.qty * i.unitPrice, currency)}</span></li>)}
+              </ul>
+              <div className="oc-meta">
+                <div>
+                  <Icon name={o.fulfilment === "delivery" ? "scooter" : "store"} size={16} />
+                  <span>{o.fulfilment === "delivery" ? <>Delivery{o.address ? ` · ${o.address}` : ""}</> : "Pickup"}</span>
+                </div>
+                {o.fulfilment === "delivery" && (
+                  <div>
+                    <Icon name="pin" size={16} />
+                    <span>
+                      {o.lat != null && o.lng != null ? <>{o.distanceKm != null ? `${o.distanceKm} km · ` : ""}<a href={directionsUrl({ lat: o.lat, lng: o.lng }, shopPoint)} target="_blank" rel="noreferrer">Directions</a></> : <span className="muted">No map pin – ask the customer for their location</span>}
+                      {o.rider && <> · {o.rider.name}{o.rider.vehicleNumber ? ` (${o.rider.vehicleNumber})` : ""}</>}
+                    </span>
+                  </div>
+                )}
+                <div>
+                  <Icon name={o.paymentMethod === "upi" ? "upi" : "cash"} size={16} />
+                  <span style={{ flex: 1 }}>{o.paymentMethod === "upi" ? "UPI" : `Cash ${o.fulfilment === "delivery" ? "on delivery" : "at pickup"}`}{" "}
+                    <span className={`badge ${o.paymentStatus === "paid" ? "green" : o.paymentStatus === "claimed" ? "amber" : ""}`}>{o.paymentStatus === "paid" ? "Paid" : o.paymentStatus === "claimed" ? "Customer says paid" : "Unpaid"}</span>
+                  </span>
+                  <span className="oc-total tabular">{money(o.total, currency)}</span>
+                </div>
+              </div>
+              {o.paymentStatus === "claimed" && (
+                <div className="pay-check">Check your UPI app for <strong>{money(o.total, currency)}</strong> with reference <strong>{o.paymentRef}</strong>, then confirm.</div>
               )}
+              {o.note && <div className="notice"><Icon name="note" />{o.note}</div>}
+              {o.status === "cancelled" && o.cancelledBy === "customer" && o.paymentStatus !== "unpaid" && o.paymentMethod === "upi" && (
+                <div className="notice"><Icon name="info" />The customer may have paid by UPI – refund them if the money arrived.</div>
+              )}
+              <div className="oc-actions">
+                <button className="btn small light" onClick={() => printSlip(o, shop, shopPoint)} title="Print order slip"><Icon name="printer" size={16} /></button>
+                {o.paymentStatus === "claimed" ? (
+                  <>
+                    <button className="btn small" onClick={() => update(o.id, { paymentStatus: "paid" })}><Icon name="check" size={16} />Received</button>
+                    <button className="btn small danger" onClick={() => { if (confirm("Tell the customer the payment was not found?")) update(o.id, { paymentStatus: "unpaid" }); }}>Not received</button>
+                  </>
+                ) : o.status !== "cancelled" && (
+                  <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
+                    {o.paymentStatus === "paid" ? "Mark unpaid" : "Mark paid"}
+                  </button>
+                )}
+                <div className="primary-actions">
+                  {nextActions(o).map((n) => (
+                    <button key={n.status} className={`btn small ${n.status === "cancelled" ? "danger" : ""}`}
+                      onClick={() => {
+                        if (n.status === "cancelled" && !confirm(`${n.label} order #${o.code}? The customer is told on WhatsApp.`)) return;
+                        if (n.status !== "out_for_delivery") return update(o.id, { status: n.status });
+                        client.riders().then(setRiders).catch(() => {}); // pick up staff added since the page loaded
+                        setDispatching(o);
+                      }}>
+                      {n.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
       {dispatching && (
         <RiderPicker riders={riders.filter((r) => r.isActive)} order={dispatching} onClose={() => setDispatching(null)}
@@ -308,37 +432,40 @@ function Items({ client, currency }: { client: Client; currency: string }) {
   return (
     <>
       <div className="toolbar">
-        <button className="btn" onClick={() => setEditing({ ...emptyForm })}>+ Add item</button>
-        <input style={{ maxWidth: 260 }} placeholder="Search items" value={q} onChange={(e) => setQ(e.target.value)} />
+        <div className="search" style={{ width: 280 }}><Icon name="search" /><input placeholder="Search items" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         <span className="muted">{items.length} items · {items.filter((i) => !i.isAvailable).length} out of stock</span>
+        <span className="grow" />
+        <button className="btn" onClick={() => setEditing({ ...emptyForm })}><Icon name="plus" size={16} />Add item</button>
       </div>
       {error && <div className="error">{error}</div>}
-      <div className="card" style={{ overflowX: "auto" }}>
+      <div className="card table-card"><div>
         <table>
-          <thead><tr><th>Item</th><th>Category</th><th>Price</th><th>In stock</th><th>Order</th><th></th></tr></thead>
+          <thead><tr><th></th><th>Item</th><th>Category</th><th>Price</th><th>In stock</th><th>Position</th><th></th></tr></thead>
           <tbody>
             {shown.map((i) => (
               <tr key={i.id}>
-                <td><strong>{i.name}</strong>{i.description && <div className="muted" style={{ fontSize: ".8rem" }}>{i.description}</div>}</td>
+                <td style={{ width: 56 }}>{i.photoUrl ? <img className="thumb-sm" src={i.photoUrl} alt="" /> : <span className="thumb-sm"><Icon name="box" size={16} /></span>}</td>
+                <td><strong>{i.name}</strong>{i.description && <div className="muted clamp" style={{ fontSize: ".8rem", maxWidth: 360 }}>{i.description}</div>}</td>
                 <td>{i.category ?? <span className="muted">–</span>}</td>
                 <td>{i.variants.length ? i.variants.map((v) => `${v.name} ${money(v.price, currency)}`).join(" · ") : money(i.price, currency)}</td>
-                <td><label className="switch"><input type="checkbox" checked={i.isAvailable} onChange={() => toggle(i)} />{i.isAvailable ? "Yes" : "No"}</label></td>
+                <td><label className="switch"><input type="checkbox" checked={i.isAvailable} onChange={() => toggle(i)} /><span className={`badge ${i.isAvailable ? "green" : "red"}`}>{i.isAvailable ? "In stock" : "Sold out"}</span></label></td>
                 <td style={{ whiteSpace: "nowrap" }}>
-                  <button className="btn small light" disabled={!!q} onClick={() => move(i, -1)} aria-label="Move up">↑</button>{" "}
-                  <button className="btn small light" disabled={!!q} onClick={() => move(i, 1)} aria-label="Move down">↓</button>
+                  <button className="icon-btn" disabled={!!q} onClick={() => move(i, -1)} aria-label="Move up"><Icon name="up" size={16} /></button>{" "}
+                  <button className="icon-btn" disabled={!!q} onClick={() => move(i, 1)} aria-label="Move down"><Icon name="down" size={16} /></button>
                 </td>
                 <td style={{ whiteSpace: "nowrap" }}>
                   <button className="btn small light" onClick={() => setEditing({
                     id: i.id, name: i.name, category: i.category ?? "", description: i.description ?? "", price: String(i.price),
                     photoUrl: i.photoUrl ?? "", isAvailable: i.isAvailable, variants: i.variants.map((v) => ({ name: v.name, price: String(v.price) })),
-                  })}>Edit</button>{" "}
-                  <button className="btn small danger" onClick={() => remove(i)}>Delete</button>
+                  })}><Icon name="edit" size={15} />Edit</button>{" "}
+                  <button className="icon-btn" style={{ color: "var(--danger)" }} onClick={() => remove(i)} aria-label={`Delete ${i.name}`}><Icon name="trash" size={16} /></button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-        {items.length === 0 && <p className="muted">No items yet. Add one, or use “Import menu (AI)” with a photo of your menu.</p>}
+        </div>
+        {items.length === 0 && <div className="empty"><Icon name="box" size={32} /><strong>No items yet</strong>Add one, or use “Import from photo” with a picture of your menu.</div>}
       </div>
       {editing && <ItemEditor client={client} form={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); load(); }} />}
     </>
@@ -388,7 +515,7 @@ function ItemEditor({ client, form: initial, onClose, onSaved }: { client: Clien
   return (
     <div className="sheet-bg" onClick={onClose}>
       <div className="sheet" onClick={(e) => e.stopPropagation()}>
-        <h2>{f.id ? "Edit item" : "Add item"}</h2>
+        <div className="sheet-head"><h2>{f.id ? "Edit item" : "Add item"}</h2><button className="icon-btn" aria-label="Close" onClick={onClose}><Icon name="x" /></button></div>
         <label>Name</label>
         <input value={f.name} onChange={(e) => set("name", e.target.value)} />
         <div className="row">
@@ -399,7 +526,7 @@ function ItemEditor({ client, form: initial, onClose, onSaved }: { client: Clien
         <input value={f.description} onChange={(e) => set("description", e.target.value)} />
         <label>Photo (optional)</label>
         <div className="photo-pick">
-          {f.photoUrl ? <img src={f.photoUrl} alt="" /> : <div className="photo-empty">📷</div>}
+          {f.photoUrl ? <img src={f.photoUrl} alt="" /> : <div className="photo-empty"><Icon name="camera" size={24} /></div>}
           <div>
             <label className="btn small light" style={{ display: "inline-block", margin: 0 }}>
               {uploading ? "Uploading…" : f.photoUrl ? "Change photo" : "Take / choose photo"}
@@ -418,7 +545,7 @@ function ItemEditor({ client, form: initial, onClose, onSaved }: { client: Clien
           <div key={k} className="row" style={{ marginBottom: 6 }}>
             <input value={v.name} placeholder="Option" onChange={(e) => set("variants", f.variants.map((x, j) => (j === k ? { ...x, name: e.target.value } : x)))} />
             <input type="number" min="0" value={v.price} placeholder="Price" onChange={(e) => set("variants", f.variants.map((x, j) => (j === k ? { ...x, price: e.target.value } : x)))} />
-            <button className="btn small light" style={{ flex: "0 0 auto" }} onClick={() => set("variants", f.variants.filter((_, j) => j !== k))}>✕</button>
+            <button className="btn small light" style={{ flex: "0 0 auto" }} onClick={() => set("variants", f.variants.filter((_, j) => j !== k))} aria-label="Remove"><Icon name="x" size={15} /></button>
           </div>
         ))}
         <button className="btn small ghost" onClick={() => set("variants", [...f.variants, { name: "", price: "" }])}>+ Add option</button>
@@ -476,7 +603,7 @@ function ImportMenu({ client, onDone }: { client: Client; onDone: () => void }) 
 
   return (
     <div className="card">
-      <h2 style={{ marginTop: 0 }}>📷 Add items from a menu photo</h2>
+      <h2 style={{ marginTop: 0, fontSize: "1.1rem" }}>Add items from a menu photo</h2>
       <p className="muted">Take a clear photo of your menu or price board. AI reads the items and prices, you check them, then save. Nothing is saved until you press “Save to menu”.</p>
       <input type="file" accept="image/*" capture="environment" onChange={(e) => e.target.files?.[0] && read(e.target.files[0])} />
       {preview && <img src={preview} alt="menu" style={{ maxWidth: 260, marginTop: 12, borderRadius: 10 }} />}
@@ -505,7 +632,7 @@ function ImportMenu({ client, onDone }: { client: Client; onDone: () => void }) 
                         <input type="number" value={it.price ?? ""} onChange={(e) => edit(k, { price: e.target.value === "" ? null : Number(e.target.value) })} />
                       )}
                     </td>
-                    <td><button className="btn small light" onClick={() => setDraft(draft.filter((_, j) => j !== k))}>✕</button></td>
+                    <td><button className="btn small light" onClick={() => setDraft(draft.filter((_, j) => j !== k))} aria-label="Remove"><Icon name="x" size={15} /></button></td>
                   </tr>
                 ))}
               </tbody>
@@ -552,7 +679,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         logoUrl: f.logoUrl || null,
         tagline: f.tagline || null,
       }));
-      setMsg("Saved ✅");
+      setMsg("Saved");
     } catch (e: any) {
       setMsg(e.message);
     }
@@ -561,8 +688,8 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
   if (!timezones.includes(f.timezone)) timezones.push(f.timezone);
   return (
     <>
-    <div className="card" style={{ maxWidth: 560 }}>
-      <h3 style={{ marginTop: 0 }}>Shop</h3>
+    <div className="card settings-card">
+      <h3>Shop</h3>
       <label>Shop name</label>
       <input value={f.name} onChange={(e) => set({ name: e.target.value })} />
       <label>Owner WhatsApp number (with country code, e.g. 919876543210)</label>
@@ -608,7 +735,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
       </div>
       <label>Shop location (for distance, delivery area and directions)</label>
       <MapPicker value={f.lat != null && f.lng != null ? { lat: f.lat, lng: f.lng } : null} onChange={(p) => set({ lat: p.lat, lng: p.lng })}
-        radiusKm={f.deliveryRadiusKm === "" ? null : Number(f.deliveryRadiusKm)} locateLabel="📍 Use this device's location (stand in the shop)" height={260} />
+        radiusKm={f.deliveryRadiusKm === "" ? null : Number(f.deliveryRadiusKm)} locateLabel="Use this device's location (stand in the shop)" height={260} />
       {(Number(f.feePerKm) > 0 || f.deliveryRadiusKm !== "") && f.lat == null && <div className="notice">Set the shop location on the map, otherwise distance rules can't work.</div>}
       <p className="muted" style={{ fontSize: ".8rem", margin: "4px 0 0" }}>
         Delivery fee = fixed fee + per-km fee × distance. Distance is estimated as straight line × 1.3. Prep time is used for the "arrives in" estimate.
@@ -621,7 +748,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         <div>
           <label>Logo</label>
           <div className="photo-pick">
-            {f.logoUrl ? <img src={f.logoUrl} alt="" /> : <div className="photo-empty">🏪</div>}
+            {f.logoUrl ? <img src={f.logoUrl} alt="" /> : <div className="photo-empty"><Icon name="store" size={24} /></div>}
             <div>
               <label className="btn small light" style={{ display: "inline-block", margin: 0 }}>
                 {uploading ? "Uploading…" : f.logoUrl ? "Change" : "Upload logo"}
@@ -646,7 +773,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
       <label className="switch"><input type="checkbox" checked={f.dailySummary} onChange={(e) => set({ dailySummary: e.target.checked })} /> Send me a sales summary on WhatsApp after closing time (or 10 pm)</label>
 
       <div className="spacer" />
-      <button className="btn" onClick={save}>Save settings</button> <span className="muted">{msg}</span>
+      <button className="btn" onClick={save}>Save settings</button> <span className="muted" style={{ marginLeft: 8 }}>{msg === "Saved" ? <><Icon name="check" size={16} /> Saved</> : msg}</span>
       <p className="muted" style={{ fontSize: ".85rem" }}>
         Tip: you can also send WhatsApp commands to the shop number: <code>out biryani</code>, <code>in biryani</code>, <code>price porotta 15</code>, <code>orders</code>, <code>close</code>, <code>open</code>.
       </p>

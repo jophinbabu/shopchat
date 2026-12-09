@@ -26,7 +26,8 @@ export interface ShopRules {
   prepMinutes: number;
 }
 export interface Branding { logoUrl: string | null; themeColor: string; tagline: string | null }
-export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null; needsLocation: boolean; upiEnabled: boolean; cashEnabled: boolean }
+export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null; needsLocation: boolean; upiEnabled: boolean; cashEnabled: boolean;
+  busy: { extraMinutes: number; until: string } | null; deliveryPausedUntil: string | null; deliveryPausedText: string | null }
 export interface Menu {
   shop: ShopPublic;
   categories: { id: number; name: string }[];
@@ -54,6 +55,9 @@ export interface PublicOrder {
   hasLocation: boolean;
   eta: { at: string; minutes: number } | null;
   rider: { name: string; phone: string; vehicleType: string; vehicleNumber: string | null } | null;
+  cancelledBy: string | null; // shop | customer
+  canCancelUntil: string | null;
+  cancelToken?: string; // only in the response to placing the order
 }
 export interface Rider { id: number; name: string; phone: string; vehicleType: string; vehicleNumber: string | null; isActive: boolean }
 export interface AdminItem extends Omit<MenuItem, "variants"> { category: string | null; variants: Variant[] }
@@ -78,18 +82,31 @@ export interface AdminOrder {
   paymentMethod: string;
   paymentRef: string | null;
   rider: Rider | null;
+  cancelledBy: string | null;
   items: { id: number; name: string; qty: number; unitPrice: number }[];
 }
 export interface Shop extends ShopRules, Branding {
   id: number; slug: string; name: string; ownerPhone: string; currency: string; upiId: string | null; isOpen: boolean; timezone: string;
   dailySummary: boolean;
   cashEnabled: boolean;
+  busyExtraMinutes: number; busyUntil: string | null; deliveryPausedUntil: string | null;
 }
 export interface Category { id: number; name: string; sortOrder: number; itemCount: number }
 export interface Customer { phone: string; name: string; orders: number; spent: number; lastOrderAt: string }
 export interface Summary {
   date: string; orders: number; cancelled: number; open: number; revenue: number; average: number; paid: number;
   delivery: number; pickup: number; topItems: { name: string; qty: number; revenue: number }[]; byHour: number[];
+}
+export interface Report {
+  period: "week" | "month"; offset: number; start: string; end: string; label: string;
+  revenue: number; orders: number; average: number; cancelled: number; delivery: number; pickup: number; upi: number; cash: number;
+  customers: number; newCustomers: number; returningCustomers: number;
+  previous: { revenue: number; orders: number; average: number };
+  change: { revenue: number | null; orders: number | null; average: number | null };
+  days: { date: string; orders: number; revenue: number }[];
+  busiestDay: { date: string; orders: number; revenue: number } | null;
+  topItems: { name: string; qty: number; revenue: number }[];
+  byHour: number[];
 }
 export interface TemplateStatus { name: string; status: string; reason?: string }
 export interface DraftItem { name: string; category?: string | null; description?: string | null; price?: number | null; variants: { name: string; price: number }[] }
@@ -116,6 +133,7 @@ export const api = {
   placeOrder: (slug: string, body: unknown) =>
     request<PublicOrder>(`/api/shops/${slug}/orders`, { method: "POST", body: JSON.stringify(body) }),
   order: (code: string) => request<PublicOrder>(`/api/orders/${code}`),
+  cancel: (code: string, token: string) => request<PublicOrder>(`/api/orders/${code}/cancel`, { method: "POST", body: JSON.stringify({ token }) }),
   claimPaid: (code: string, ref: string) => request<PublicOrder>(`/api/orders/${code}/paid`, { method: "POST", body: JSON.stringify({ ref }) }),
 };
 
@@ -149,6 +167,9 @@ export const admin = (token: string) => ({
   orderItems: (ids: number[]) => request("/api/admin/items-order", { method: "PUT", body: JSON.stringify({ ids }) }, token),
   customers: () => request<Customer[]>("/api/admin/customers", {}, token),
   summary: (date?: string) => request<Summary>(`/api/admin/summary${date ? `?date=${date}` : ""}`, {}, token),
+  report: (period: "week" | "month", offset: number) => request<Report>(`/api/admin/report?period=${period}&offset=${offset}`, {}, token),
+  setBusy: (extraMinutes: number, forMinutes = 120) => request<Shop>("/api/admin/busy", { method: "PUT", body: JSON.stringify({ extraMinutes, forMinutes }) }, token),
+  pauseDelivery: (forMinutes: number | null) => request<Shop>("/api/admin/delivery-pause", { method: "PUT", body: JSON.stringify({ forMinutes }) }, token),
   downloadCsv: async (from: string, to: string) => {
     const res = await fetch(`/api/admin/orders.csv?from=${from}&to=${to}`, { headers: { "x-admin-token": token } });
     if (!res.ok) throw new Error("Export failed");

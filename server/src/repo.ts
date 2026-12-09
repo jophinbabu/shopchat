@@ -176,7 +176,7 @@ export const openOrdersSince = (shopId: number, since: Date) =>
 
 export async function updateOrder(
   id: number,
-  data: { status?: string; paymentStatus?: string; paymentRef?: string | null; paymentMethod?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
+  data: { status?: string; cancelledBy?: string | null; paymentStatus?: string; paymentRef?: string | null; paymentMethod?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
 ) {
   await db
     .update(orders)
@@ -317,3 +317,13 @@ export const openDeliveryOrderWithoutLocation = (shopId: number, phone: string) 
     ),
     orderBy: [desc(orders.createdAt)],
   });
+
+/** Which of these phone numbers ordered before `before` (to count returning customers). */
+export async function phonesSeenBefore(shopId: number, phones: string[], before: Date) {
+  if (!phones.length) return new Set<string>();
+  const rows = await db
+    .selectDistinct({ phone: orders.customerPhone })
+    .from(orders)
+    .where(and(eq(orders.shopId, shopId), inArray(orders.customerPhone, phones), lt(orders.createdAt, before)));
+  return new Set(rows.map((r) => r.phone));
+}
