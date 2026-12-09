@@ -24,7 +24,10 @@ async function send(to: string, payload: Payload): Promise<void> {
     headers: { Authorization: `Bearer ${config.whatsapp.token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!res.ok) {
+  if (res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { messages?: { id: string }[] };
+    console.log(`[whatsapp] sent ${String(payload.type)} to ${mask(to)} (id ${data.messages?.[0]?.id ?? "?"})`);
+  } else {
     // Common causes: expired temporary token, recipient not added as a test number,
     // or the 24-hour customer service window has closed (needs a template message).
     console.error(`[whatsapp] send failed ${res.status}:`, await res.text());
@@ -83,4 +86,19 @@ export function extractMessages(body: any): IncomingMessage[] {
     }
   }
   return out;
+}
+
+/** Show only the last 4 digits of a phone number in logs. */
+export const mask = (phone: string) => `…${phone.slice(-4)}`;
+
+/** Delivery problems arrive later as "statuses" webhooks (e.g. 131030 = number not in the test allow-list). */
+export function logStatuses(body: any) {
+  for (const entry of body?.entry ?? []) {
+    for (const change of entry?.changes ?? []) {
+      for (const st of change?.value?.statuses ?? []) {
+        const errs = (st.errors ?? []).map((e: any) => `${e.code} ${e.title}${e.error_data?.details ? ` – ${e.error_data.details}` : ""}`);
+        console.log(`[whatsapp] status ${st.status} for ${mask(String(st.recipient_id ?? ""))}${errs.length ? ` ERROR: ${errs.join("; ")}` : ""}`);
+      }
+    }
+  }
 }

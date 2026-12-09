@@ -1,7 +1,7 @@
 import { Router } from "express";
 import * as repo from "../repo.js";
 import { config } from "../config.js";
-import { extractMessages, wa, type IncomingMessage } from "../lib/whatsapp.js";
+import { extractMessages, logStatuses, mask, wa, type IncomingMessage } from "../lib/whatsapp.js";
 import { HELP_TEXT, matchItem, parseOwnerCommand } from "../lib/commands.js";
 import { money } from "../lib/notify.js";
 
@@ -21,7 +21,10 @@ webhookRouter.get("/", (req, res) => {
 
 webhookRouter.post("/", async (req, res) => {
   res.sendStatus(200); // reply fast; Meta retries if we are slow
-  for (const msg of extractMessages(req.body)) {
+  logStatuses(req.body);
+  const messages = extractMessages(req.body);
+  for (const m of messages) console.log(`[webhook] message from ${mask(m.from)}: ${m.buttonId ?? (m.text ?? "(non-text)").slice(0, 40)}`);
+  for (const msg of messages) {
     handleMessage(msg).catch((e) => console.error("[webhook] error", e));
   }
 });
