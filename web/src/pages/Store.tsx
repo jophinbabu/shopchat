@@ -238,6 +238,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
   const [remember, setRemember] = useState(true);
   const [website, setWebsite] = useState(""); // hidden spam trap
   const [fulfilment, setFulfilment] = useState<"pickup" | "delivery">(shop.pickupEnabled ? "pickup" : "delivery");
+  const [payment, setPayment] = useState<"cash" | "upi">(shop.cashEnabled || !shop.upiEnabled ? "cash" : "upi");
   const [point, setPoint] = useState<Point | null>(me.lat != null && me.lng != null ? { lat: me.lat, lng: me.lng } : null);
   const shopPoint = shop.lat != null && shop.lng != null ? { lat: shop.lat, lng: shop.lng } : null;
   const km = fulfilment === "delivery" && point && shopPoint ? roadKm(shopPoint, point) : null;
@@ -269,6 +270,7 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         customerPhone: phone,
         fulfilment,
         address: fulfilment === "delivery" ? address : null,
+        paymentMethod: payment,
         lat: fulfilment === "delivery" ? point?.lat ?? null : null,
         lng: fulfilment === "delivery" ? point?.lng ?? null : null,
         note,
@@ -351,6 +353,20 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         )}
         {!outside && (fulfilment === "pickup" || point || !shop.needsLocation) && (
           <p className="eta-line">⏱️ {fulfilment === "delivery" ? `Arrives in ${minutesRange(etaMinutes)}` : `Ready for pickup in ${minutesRange(etaMinutes)}`}</p>
+        )}
+        {(shop.upiEnabled || shop.cashEnabled) && (
+          <>
+            <label>Payment</label>
+            <div className="seg">
+              {shop.upiEnabled && <button className={payment === "upi" ? "on" : ""} onClick={() => setPayment("upi")}>📱 UPI (GPay, PhonePe, Paytm)</button>}
+              {shop.cashEnabled && (
+                <button className={payment === "cash" ? "on" : ""} onClick={() => setPayment("cash")}>
+                  💵 Cash {fulfilment === "delivery" ? "on delivery" : "at pickup"}
+                </button>
+              )}
+            </div>
+            {payment === "upi" && <small className="muted">After placing the order you'll get a Pay button and QR code. The money goes straight to the shop.</small>}
+          </>
         )}
         <input className="hp" tabIndex={-1} autoComplete="off" aria-hidden="true" value={website} onChange={(e) => setWebsite(e.target.value)} name="website" />
         <label className="switch" style={{ marginTop: 8 }}><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember my details on this phone</label>

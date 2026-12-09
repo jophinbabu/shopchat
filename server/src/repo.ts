@@ -176,7 +176,7 @@ export const openOrdersSince = (shopId: number, since: Date) =>
 
 export async function updateOrder(
   id: number,
-  data: { status?: string; paymentStatus?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
+  data: { status?: string; paymentStatus?: string; paymentRef?: string | null; paymentMethod?: string; riderId?: number | null; outForDeliveryAt?: Date | null; lat?: number; lng?: number; distanceKm?: number },
 ) {
   await db
     .update(orders)

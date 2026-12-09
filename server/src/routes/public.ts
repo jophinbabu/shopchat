@@ -2,7 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import * as repo from "../repo.js";
 import { priceCart, PricingError, orderCode } from "../lib/pricing.js";
-import { upiLink } from "../lib/upi.js";
+import { upiLink, UPI_REF } from "../lib/upi.js";
 import { applyShopRules, closedMessage, openNow, RuleError } from "../lib/shopRules.js";
 import { events } from "../lib/events.js";
 import { hit } from "../lib/rateLimit.js";
@@ -37,6 +37,8 @@ publicRouter.get("/shops/:slug/menu", async (req, res) => {
       feePerKm: shop.feePerKm,
       prepMinutes: shop.prepMinutes,
       needsLocation: needsLocation(shop),
+      upiEnabled: Boolean(shop.upiId) && shop.currency === "INR",
+      cashEnabled: shop.cashEnabled,
       logoUrl: shop.logoUrl,
       themeColor: shop.themeColor,
       tagline: shop.tagline,
@@ -68,6 +70,7 @@ const OrderBody = z.object({
   note: z.string().trim().max(300).optional().nullable(),
   lat: z.number().min(-90).max(90).optional().nullable(),
   lng: z.number().min(-180).max(180).optional().nullable(),
+  paymentMethod: z.enum(["cash", "upi"]).optional(),
   website: z.string().optional(), // honeypot: hidden field real people leave empty
   items: z
     .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int() }))
@@ -119,6 +122,11 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
     throw e;
   }
 
+  const upiOk = Boolean(shop.upiId) && shop.currency === "INR";
+  const paymentMethod = body.paymentMethod ?? (shop.cashEnabled || !upiOk ? "cash" : "upi");
+  if (paymentMethod === "upi" && !upiOk) return res.status(400).json({ error: "This shop doesn't take UPI online. Choose cash." });
+  if (paymentMethod === "cash" && !shop.cashEnabled && upiOk) return res.status(400).json({ error: "This shop takes UPI only. Choose UPI." });
+
   let code = orderCode();
   while (await repo.codeExists(code)) code = orderCode();
 
@@ -131,6 +139,7 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
       fulfilment: body.fulfilment,
       address: body.fulfilment === "delivery" ? body.address : null,
       note: body.note || null,
+      paymentMethod,
       lat: point?.lat ?? null,
       lng: point?.lng ?? null,
       distanceKm,
@@ -167,6 +176,9 @@ function publicOrder(
     code: order.code,
     status: order.status,
     paymentStatus: order.paymentStatus,
+    paymentMethod: order.paymentMethod,
+    paymentRef: order.paymentRef,
+    upiId: order.paymentMethod === "upi" && shop.currency === "INR" ? shop.upiId : null,
     subtotal: order.subtotal,
     deliveryFee: order.deliveryFee,
     total: order.total,
@@ -182,8 +194,23 @@ function publicOrder(
     items: order.items.map((i) => ({ itemId: i.itemId, name: i.name, qty: i.qty, unitPrice: i.unitPrice })),
     shopSlug: (shop as { slug?: string }).slug ?? null,
     upiLink:
-      shop.upiId && shop.currency === "INR"
+      shop.upiId && shop.currency === "INR" && order.paymentMethod === "upi"
         ? upiLink({ upiId: shop.upiId, payeeName: shop.name, amount: order.total, note: `Order ${order.code}` })
         : null,
   };
 }
+
+/** Customer says "I've paid" and gives the UPI reference number (UTR). The owner then confirms it. */
+publicRouter.post("/orders/:code/paid", async (req, res) => {
+  if (!hit(`paid:${req.ip}`, 10, 10 * 60_000)) return res.status(429).json({ error: "Too many tries. Please wait a few minutes." });
+  const { ref } = z
+    .object({ ref: z.string().trim().transform((v) => v.replace(/\s/g, "")).pipe(z.string().regex(UPI_REF, "Enter the UPI reference number (usually 12 digits)")) })
+    .parse(req.body);
+  const order = await repo.getOrderByCode(req.params.code.toUpperCase());
+  if (!order) return res.status(404).json({ error: "Order not found" });
+  if (order.status === "cancelled") return res.status(409).json({ error: "This order was cancelled" });
+  if (order.paymentStatus === "paid") return res.json(publicOrder(order, order.shop));
+  const updated = await repo.updateOrder(order.id, { paymentStatus: "claimed", paymentRef: ref, paymentMethod: "upi" });
+  events.emitOrder(order.shopId, { type: "payment.claimed", orderId: order.id, code: order.code });
+  res.json(publicOrder({ ...updated, shop: order.shop } as any, order.shop));
+});

@@ -29,6 +29,13 @@
       "when": 1796815204066,
       "tag": "0003_delivery",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796817655614,
+      "tag": "0004_upi_payments",
+      "breakpoints": true
     }
   ]
 }

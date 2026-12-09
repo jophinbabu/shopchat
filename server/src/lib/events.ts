@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 
 /** In-process event bus for live dashboard updates (Server-Sent Events). */
 export interface OrderEvent {
-  type: "order.created" | "order.updated";
+  type: "order.created" | "order.updated" | "payment.claimed";
   orderId: number;
   code: string;
 }

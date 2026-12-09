@@ -10,6 +10,8 @@ import { events } from "../lib/events.js";
 import { HHMM } from "../lib/shopRules.js";
 import { saveUpload, UploadError } from "../lib/uploads.js";
 import { requireAdmin } from "./auth.js";
+import { UPI_ID } from "../lib/upi.js";
+import { notifyPayment } from "../lib/notify.js";
 import { VEHICLES } from "../lib/geo.js";
 import { dayRange, localDate, ordersCsv, summarize } from "../lib/reports.js";
 import { createMissingTemplates, templateStatuses } from "../lib/templates.js";
@@ -39,7 +41,9 @@ const ShopPatch = z.object({
     .transform((s) => s.replace(/\D/g, ""))
     .optional(),
   currency: z.string().trim().length(3).toUpperCase().optional(),
-  upiId: z.string().trim().max(80).nullable().optional(),
+  upiId: z.union([z.string().trim().regex(UPI_ID, "Enter a UPI ID like shopname@okicici"), z.literal("")]).nullable().optional()
+    .transform((v) => (v === undefined ? undefined : v || null)),
+  cashEnabled: z.boolean().optional(),
   isOpen: z.boolean().optional(),
   openTime: z.union([z.string().regex(HHMM, "Use HH:MM, e.g. 09:30"), z.literal("")]).nullable().optional()
     .transform((v) => v || null),
@@ -79,6 +83,9 @@ adminRouter.patch("/shop", async (req, res) => {
   // keep keys that were not sent untouched (transform turns undefined hours into null)
   for (const k of ["openTime", "closeTime"] as const) if (!(k in req.body)) delete (patch as any)[k];
   const next = { ...shop, ...patch };
+  if (!next.cashEnabled && !(next.upiId && next.currency === "INR")) {
+    return res.status(400).json({ error: "Turn on cash payments or add a UPI ID, so customers can pay" });
+  }
   if (next.pickupEnabled === false && next.deliveryEnabled === false) {
     return res.status(400).json({ error: "Turn on pickup or delivery (or both)" });
   }
@@ -194,6 +201,15 @@ adminRouter.patch("/orders/:id", async (req, res) => {
     extra.outForDeliveryAt = new Date();
   }
   const order = await repo.updateOrder(existing.id, { ...body, ...extra });
+  // UPI check: owner confirms (or rejects) the payment the customer claimed
+  if (body.paymentStatus && existing.paymentMethod === "upi" && body.paymentStatus !== existing.paymentStatus) {
+    if (body.paymentStatus === "paid") notifyPayment(shop, order, true).catch((e) => console.error(e));
+    else if (existing.paymentStatus === "claimed") {
+      notifyPayment(shop, order, false).catch((e) => console.error(e));
+      await repo.updateOrder(order.id, { paymentRef: null });
+      order.paymentRef = null;
+    }
+  }
   if (body.status && body.status !== existing.status) {
     notifyCustomerStatus(shop, order).catch((e) => console.error(e));
   }

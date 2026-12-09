@@ -26,7 +26,7 @@ export interface ShopRules {
   prepMinutes: number;
 }
 export interface Branding { logoUrl: string | null; themeColor: string; tagline: string | null }
-export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null; needsLocation: boolean }
+export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null; needsLocation: boolean; upiEnabled: boolean; cashEnabled: boolean }
 export interface Menu {
   shop: ShopPublic;
   categories: { id: number; name: string }[];
@@ -35,7 +35,10 @@ export interface Menu {
 export interface PublicOrder {
   code: string;
   status: string;
-  paymentStatus: string;
+  paymentStatus: string; // unpaid | claimed | paid
+  paymentMethod: string; // cash | upi
+  paymentRef: string | null;
+  upiId: string | null;
   subtotal: number;
   deliveryFee: number;
   total: number;
@@ -72,12 +75,15 @@ export interface AdminOrder {
   lng: number | null;
   distanceKm: number | null;
   outForDeliveryAt: string | null;
+  paymentMethod: string;
+  paymentRef: string | null;
   rider: Rider | null;
   items: { id: number; name: string; qty: number; unitPrice: number }[];
 }
 export interface Shop extends ShopRules, Branding {
   id: number; slug: string; name: string; ownerPhone: string; currency: string; upiId: string | null; isOpen: boolean; timezone: string;
   dailySummary: boolean;
+  cashEnabled: boolean;
 }
 export interface Category { id: number; name: string; sortOrder: number; itemCount: number }
 export interface Customer { phone: string; name: string; orders: number; spent: number; lastOrderAt: string }
@@ -110,6 +116,7 @@ export const api = {
   placeOrder: (slug: string, body: unknown) =>
     request<PublicOrder>(`/api/shops/${slug}/orders`, { method: "POST", body: JSON.stringify(body) }),
   order: (code: string) => request<PublicOrder>(`/api/orders/${code}`),
+  claimPaid: (code: string, ref: string) => request<PublicOrder>(`/api/orders/${code}/paid`, { method: "POST", body: JSON.stringify({ ref }) }),
 };
 
 export const admin = (token: string) => ({

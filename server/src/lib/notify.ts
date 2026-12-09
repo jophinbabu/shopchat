@@ -116,3 +116,15 @@ export async function notifyOwnerSummary(
     params: [shop.name, dateLabel, String(s.orders), money(s.revenue, shop.currency), top],
   });
 }
+
+/** Tell the customer the shop confirmed (or couldn't find) their UPI payment. */
+export async function notifyPayment(shop: ShopLite, order: OrderWithItems, received: boolean) {
+  const track = `${config.publicBaseUrl}/o/${order.code}`;
+  const msg = received
+    ? `Payment of ${money(order.total, shop.currency)} received. Thank you!`
+    : `We couldn't find your payment of ${money(order.total, shop.currency)}. Please check the reference number or contact the shop.`;
+  await smartSend(shop.id, order.customerPhone, `${received ? "✅" : "⚠️"} Order *#${order.code}* at ${shop.name}: ${msg}`, {
+    name: TEMPLATES.orderUpdate,
+    params: [order.code, shop.name, msg, track],
+  });
+}

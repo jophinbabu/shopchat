@@ -18,8 +18,8 @@ export default function Admin() {
   const client = useMemo(() => admin(token), [token]);
   const tabRef = useRef(tab);
   tabRef.current = tab;
-  const onNewOrder = useCallback((code: string) => {
-    setToast(`🛒 New order #${code}`);
+  const onNewOrder = useCallback((code: string, text?: string) => {
+    setToast(text ?? `🛒 New order #${code}`);
     window.setTimeout(() => setToast(""), 8000);
     if (tabRef.current !== "orders") setUnseen((n) => n + 1);
   }, []);
@@ -116,7 +116,7 @@ function flashTitle(text: string) {
   window.addEventListener("focus", stop);
 }
 
-function Orders({ client, token, shop, onNewOrder }: { client: Client; token: string; shop: Shop; onNewOrder: (code: string) => void }) {
+function Orders({ client, token, shop, onNewOrder }: { client: Client; token: string; shop: Shop; onNewOrder: (code: string, text?: string) => void }) {
   const currency = shop.currency;
   const [orders, setOrders] = useState<AdminOrder[]>([]);
   const [filter, setFilter] = useState<"open" | "all">("open");
@@ -139,6 +139,11 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
     es.addEventListener("order", (msg) => {
       const e = JSON.parse((msg as MessageEvent).data) as { type: string; code: string };
       load();
+      if (e.type === "payment.claimed") {
+        newOrderRef.current(e.code, `💰 #${e.code}: customer says paid by UPI – check your UPI app`);
+        if (alertsRef.current) beep();
+        return;
+      }
       if (e.type !== "order.created") return;
       flashTitle(`🛒 New order #${e.code}`);
       newOrderRef.current(e.code);
@@ -193,6 +198,9 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
         <span className="muted" title={live ? "New orders appear instantly" : "Reconnecting… (checking every 30 s)"}>
           {live ? "🟢 Live" : "🟠 Reconnecting"}
         </span>
+        {orders.some((o) => o.paymentStatus === "claimed") && (
+          <span className="badge amber">💰 {orders.filter((o) => o.paymentStatus === "claimed").length} payment(s) to check</span>
+        )}
         <span className="muted">Today: {today.length} orders · {money(today.reduce((s, o) => s + o.total, 0), currency)}</span>
         <button className="btn small light" onClick={load}>Refresh</button>
       </div>
@@ -218,6 +226,15 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
                 {o.rider && <> · {VEHICLE_ICON[o.rider.vehicleType] ?? "🛵"} {o.rider.name}{o.rider.vehicleNumber ? ` (${o.rider.vehicleNumber})` : ""}</>}
               </div>
             )}
+            <div className="muted" style={{ fontSize: ".85rem", marginTop: 4 }}>
+              {o.paymentMethod === "upi" ? "📱 UPI" : `💵 Cash ${o.fulfilment === "delivery" ? "on delivery" : "at pickup"}`} ·{" "}
+              {o.paymentStatus === "paid" ? "paid ✅" : o.paymentStatus === "claimed" ? "customer says paid" : "not paid yet"}
+            </div>
+            {o.paymentStatus === "claimed" && (
+              <div className="pay-check">
+                💰 Check your UPI app for <strong>{money(o.total, currency)}</strong> with reference <strong>{o.paymentRef}</strong>, then confirm.
+              </div>
+            )}
             {o.note && <div className="notice" style={{ margin: "8px 0 0" }}>📝 {o.note}</div>}
             <div className="toolbar" style={{ marginBottom: 0 }}>
               {nextActions(o).map((n) => (
@@ -231,9 +248,16 @@ function Orders({ client, token, shop, onNewOrder }: { client: Client; token: st
                 </button>
               ))}
               <button className="btn small light" onClick={() => printSlip(o, shop, shopPoint)} title="Print order slip">🖨️ Print</button>
-              <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
-                {o.paymentStatus === "paid" ? "✅ Paid" : "Mark paid"}
-              </button>
+              {o.paymentStatus === "claimed" ? (
+                <>
+                  <button className="btn small" onClick={() => update(o.id, { paymentStatus: "paid" })}>✅ Confirm {money(o.total, currency)} received</button>
+                  <button className="btn small danger" onClick={() => { if (confirm("Tell the customer the payment was not found?")) update(o.id, { paymentStatus: "unpaid" }); }}>Not received</button>
+                </>
+              ) : (
+                <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
+                  {o.paymentStatus === "paid" ? "✅ Paid" : "Mark paid"}
+                </button>
+              )}
             </div>
           </div>
         ))}
@@ -504,6 +528,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
     deliveryFee: String(shop.deliveryFee ?? 0), freeDeliveryAbove: shop.freeDeliveryAbove == null ? "" : String(shop.freeDeliveryAbove),
     minOrder: String(shop.minOrder ?? 0),
     logoUrl: shop.logoUrl ?? "", themeColor: shop.themeColor ?? "#075e54", tagline: shop.tagline ?? "", dailySummary: shop.dailySummary,
+    cashEnabled: shop.cashEnabled,
     lat: shop.lat, lng: shop.lng, deliveryRadiusKm: shop.deliveryRadiusKm == null ? "" : String(shop.deliveryRadiusKm),
     feePerKm: String(shop.feePerKm ?? 0), prepMinutes: String(shop.prepMinutes ?? 15),
   });
@@ -548,8 +573,12 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
             {["INR", "AED", "SAR", "QAR", "OMR", "KWD", "BHD"].map((c) => <option key={c}>{c}</option>)}
           </select>
         </div>
-        <div><label>UPI ID (India only)</label><input value={f.upiId} onChange={(e) => set({ upiId: e.target.value })} placeholder="shop@okicici" /></div>
+        <div><label>UPI ID (India only)</label><input value={f.upiId} onChange={(e) => set({ upiId: e.target.value.trim() })} placeholder="shop@okicici" /></div>
       </div>
+      <p className="muted" style={{ fontSize: ".8rem", margin: "4px 0 0" }}>
+        With a UPI ID, customers can pay you directly (GPay / PhonePe / Paytm) – free, money goes straight to your bank. They send the UPI reference and you confirm it here.
+      </p>
+      <label className="switch" style={{ marginTop: 8 }}><input type="checkbox" checked={f.cashEnabled} onChange={(e) => set({ cashEnabled: e.target.checked })} /> Accept cash on delivery / at pickup</label>
 
       <h3>Opening hours</h3>
       <label className="switch"><input type="checkbox" checked={f.isOpen} onChange={(e) => set({ isOpen: e.target.checked })} /> Taking orders (turn off to close for the day)</label>

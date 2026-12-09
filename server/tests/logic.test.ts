@@ -96,7 +96,7 @@ describe("UPI link", () => {
   it("builds a upi:// link with the amount", () => {
     const link = upiLink({ upiId: "shop@okicici", payeeName: "Demo Shop", amount: 470, note: "Order SR8M" });
     expect(link).toContain("upi://pay?");
-    expect(link).toContain("pa=shop%40okicici");
+    expect(link).toContain("pa=shop@okicici");
     expect(link).toContain("am=470.00");
   });
 });

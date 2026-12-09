@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, money, type PublicOrder } from "../api";
 import { VEHICLE_ICON, VEHICLE_LABEL } from "../geo";
+import UpiPay from "../components/UpiPay";
 
 const PICKUP_STEPS = ["new", "accepted", "ready", "completed"];
 const DELIVERY_STEPS = ["new", "accepted", "ready", "out_for_delivery", "completed"];
@@ -89,18 +90,12 @@ export default function OrderStatus() {
             <span style={{ textAlign: "right" }}>{money(order.total, order.currency)}</span>
           </div>
           <p style={{ marginBottom: 0 }}>
-            Payment: <span className={`badge ${order.paymentStatus === "paid" ? "green" : "amber"}`}>{order.paymentStatus}</span>
+            Payment: {order.paymentMethod === "upi" ? "📱 UPI" : `💵 Cash ${order.fulfilment === "delivery" ? "on delivery" : "at pickup"}`}{" "}
+            <span className={`badge ${order.paymentStatus === "paid" ? "green" : "amber"}`}>{order.paymentStatus === "claimed" ? "checking" : order.paymentStatus}</span>
           </p>
         </div>
-        {order.upiLink && order.paymentStatus !== "paid" && order.status !== "cancelled" && (
-          <>
-            <div className="spacer" />
-            <a className="btn block" style={{ display: "block", textAlign: "center", textDecoration: "none" }} href={order.upiLink}>
-              Pay {money(order.total, order.currency)} with UPI
-            </a>
-            <p className="muted center" style={{ fontSize: ".8rem" }}>Opens GPay / PhonePe / Paytm on your phone.</p>
-          </>
-        )}
+        <div className="spacer" />
+        <UpiPay order={order} onUpdate={setOrder} />
         <p className="muted center" style={{ fontSize: ".85rem" }}>
           Updates are also sent to you on WhatsApp. Questions? <a href={`tel:+${order.shopPhone}`}>Call the shop</a>
         </p>

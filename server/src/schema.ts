@@ -15,6 +15,7 @@ export const shops = sqliteTable("shops", {
   ownerPhone: text("owner_phone").notNull(), // digits with country code, e.g. 919876543210
   currency: text("currency").notNull().default("INR"),
   upiId: text("upi_id"), // e.g. shopname@okicici, used for UPI payment links
+  cashEnabled: integer("cash_enabled", { mode: "boolean" }).notNull().default(true), // cash on delivery / at pickup
   isOpen: integer("is_open", { mode: "boolean" }).notNull().default(true), // manual open/close switch
   // Opening hours in the shop's local time, "HH:MM". Empty = open all day. Close earlier than open = past midnight.
   openTime: text("open_time"),
@@ -88,7 +89,9 @@ export const orders = sqliteTable(
     address: text("address"),
     note: text("note"),
     status: text("status").notNull().default("new"), // new | accepted | ready | out_for_delivery | completed | cancelled
-    paymentStatus: text("payment_status").notNull().default("unpaid"), // unpaid | paid
+    paymentStatus: text("payment_status").notNull().default("unpaid"), // unpaid | claimed (customer says paid) | paid
+    paymentMethod: text("payment_method").notNull().default("cash"), // cash | upi
+    paymentRef: text("payment_ref"), // UPI reference (UTR) the customer typed
     subtotal: real("subtotal").notNull().default(0), // items only
     deliveryFee: real("delivery_fee").notNull().default(0),
     total: real("total").notNull(), // subtotal + delivery fee

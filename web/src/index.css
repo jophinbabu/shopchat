@@ -154,3 +154,10 @@ h3 { margin: 18px 0 6px; }
 .rider-icon { font-size: 34px; width: 52px; height: 52px; display: grid; place-items: center; background: #eef6f4; border-radius: 50%; }
 .badge.purple { background: #efe7ff; color: #5b2bb5; }
 .rider-choice { display: flex; align-items: center; gap: 10px; justify-content: flex-start; margin-top: 8px; text-align: left; }
+
+/* UPI payment */
+.pay-box { background: #fff; border: 2px solid var(--brand); border-radius: 14px; padding: 14px; }
+.pay-box.paid { border-color: #2e9e5b; background: #eefaf2; }
+.pay-box hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+.upi-qr { display: block; width: 220px; height: 220px; margin: 10px auto; image-rendering: pixelated; }
+.pay-check { background: #fff6e0; border: 1px solid #f0c64f; border-radius: 10px; padding: 8px 10px; margin-top: 8px; font-size: .9rem; }
