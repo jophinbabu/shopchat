@@ -15,6 +15,8 @@ export const config = {
     phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID ?? "",
     verifyToken: process.env.WHATSAPP_VERIFY_TOKEN ?? "my-verify-token",
     graphVersion: process.env.WHATSAPP_GRAPH_VERSION ?? "v21.0",
+    // WhatsApp Business Account ID (Meta → WhatsApp → API Setup), needed to create message templates.
+    wabaId: process.env.WHATSAPP_WABA_ID ?? "",
   },
 
   gemini: {

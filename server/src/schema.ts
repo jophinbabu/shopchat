@@ -25,6 +25,13 @@ export const shops = sqliteTable("shops", {
   deliveryFee: real("delivery_fee").notNull().default(0),
   freeDeliveryAbove: real("free_delivery_above"), // e.g. free delivery for orders above 500
   minOrder: real("min_order").notNull().default(0), // minimum item total to place an order
+  // Branding on the store page
+  logoUrl: text("logo_url"),
+  themeColor: text("theme_color").notNull().default("#075e54"),
+  tagline: text("tagline"),
+  // Daily sales summary sent to the owner on WhatsApp at closing time
+  dailySummary: integer("daily_summary", { mode: "boolean" }).notNull().default(true),
+  lastSummaryDate: text("last_summary_date"), // "YYYY-MM-DD" in the shop's time zone
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
 });
 
@@ -124,5 +131,37 @@ export const photos = sqliteTable("photos", {
   name: text("name").primaryKey(), // e.g. "90b7…e2.jpg"
   mime: text("mime").notNull(),
   data: blob("data", { mode: "buffer" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+});
+
+/** Everyone who ordered or messaged the shop. lastInboundAt = last WhatsApp message FROM them (24-hour window). */
+export const contacts = sqliteTable(
+  "contacts",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+    phone: text("phone").notNull(),
+    name: text("name"),
+    lastInboundAt: integer("last_inbound_at", { mode: "timestamp_ms" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+  },
+  (t) => [uniqueIndex("contacts_shop_phone").on(t.shopId, t.phone)],
+);
+
+/** Dashboard logins. Only a SHA-256 hash of the session token is stored. */
+export const sessions = sqliteTable("sessions", {
+  tokenHash: text("token_hash").primaryKey(),
+  shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
+});
+
+/** One-time login codes sent to the owner's WhatsApp. */
+export const loginCodes = sqliteTable("login_codes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  shopId: integer("shop_id").notNull().references(() => shops.id, { onDelete: "cascade" }),
+  codeHash: text("code_hash").notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(now),
 });

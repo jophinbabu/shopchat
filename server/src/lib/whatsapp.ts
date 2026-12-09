@@ -9,14 +9,14 @@ type Payload = Record<string, unknown>;
 
 export const sentLog: { to: string; payload: Payload }[] = []; // handy for tests / debugging
 
-async function send(to: string, payload: Payload): Promise<void> {
+async function send(to: string, payload: Payload): Promise<boolean> {
   const body = { messaging_product: "whatsapp", recipient_type: "individual", to, ...payload };
   sentLog.push({ to, payload });
   if (sentLog.length > 200) sentLog.shift();
 
   if (!whatsappEnabled()) {
     console.log(`[whatsapp dry-run] -> ${to}:`, JSON.stringify(payload));
-    return;
+    return true;
   }
   const url = `https://graph.facebook.com/${config.whatsapp.graphVersion}/${config.whatsapp.phoneNumberId}/messages`;
   const res = await fetch(url, {
@@ -27,14 +27,27 @@ async function send(to: string, payload: Payload): Promise<void> {
   if (res.ok) {
     const data = (await res.json().catch(() => ({}))) as { messages?: { id: string }[] };
     console.log(`[whatsapp] sent ${String(payload.type)} to ${mask(to)} (id ${data.messages?.[0]?.id ?? "?"})`);
+    return true;
   } else {
     // Common causes: expired temporary token, recipient not added as a test number,
     // or the 24-hour customer service window has closed (needs a template message).
     console.error(`[whatsapp] send failed ${res.status}:`, await res.text());
+    return false;
   }
 }
 
+/** Template variables may not contain new lines, tabs or 4+ spaces in a row. */
+const clean = (v: string) => String(v).replace(/[\n\t]+/g, " ").replace(/ {4,}/g, "   ").trim().slice(0, 900) || "-";
+
 export const wa = {
+  /** Approved template message: works outside the 24-hour window (Meta may charge per conversation). */
+  template: (to: string, name: string, params: string[], opts: { otpCode?: string; lang?: string } = {}) => {
+    const components: unknown[] = [];
+    if (params.length) components.push({ type: "body", parameters: params.map((p) => ({ type: "text", text: clean(p) })) });
+    if (opts.otpCode) components.push({ type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: opts.otpCode }] });
+    return send(to, { type: "template", template: { name, language: { code: opts.lang ?? "en" }, components } });
+  },
+
   text: (to: string, text: string) => send(to, { type: "text", text: { preview_url: true, body: text } }),
 
   /** Up to 3 quick-reply buttons (WhatsApp limit). Titles max 20 characters. */

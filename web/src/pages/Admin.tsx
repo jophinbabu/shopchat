@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { admin, money, type AdminItem, type AdminOrder, type DraftItem, type Shop } from "../api";
+import { admin, auth, money, type AdminItem, type AdminOrder, type DraftItem, type Shop } from "../api";
+import { Categories, Customers, Login, Poster, Today, WhatsAppTemplates, printSlip } from "./AdminExtras";
 
 const TOKEN_KEY = "shopchat_admin_token";
-type Tab = "orders" | "items" | "import" | "settings";
+type Tab = "orders" | "today" | "items" | "categories" | "customers" | "poster" | "import" | "settings";
 
 export default function Admin() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
@@ -33,26 +34,30 @@ export default function Admin() {
 
   return (
     <>
-      <header className="topbar">
+      <header className="topbar no-print">
         <div>
           <h1>{shop.name} · Dashboard</h1>
           <small>{shop.isOpen ? "🟢 Taking orders" : "🔴 Closed"} · store link: {location.origin}/s/{shop.slug}</small>
         </div>
-        <button className="btn small light" onClick={() => { localStorage.removeItem(TOKEN_KEY); setToken(""); setShop(null); }}>Log out</button>
+        <button className="btn small light no-print" onClick={() => { auth.logout(token); localStorage.removeItem(TOKEN_KEY); setToken(""); setShop(null); }}>Log out</button>
       </header>
       <div className="page wide">
-        <div className="tabs" style={{ top: 64 }}>
-          {(["orders", "items", "import", "settings"] as Tab[]).map((t) => (
+        <div className="tabs no-print" style={{ top: 64 }}>
+          {(["orders", "today", "items", "categories", "customers", "poster", "import", "settings"] as Tab[]).map((t) => (
             <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-              {{ orders: `🧾 Orders${unseen ? ` (${unseen} new)` : ""}`, items: "📦 Items", import: "📷 Import menu (AI)", settings: "⚙️ Settings" }[t]}
+              {{ orders: `🧾 Orders${unseen ? ` (${unseen} new)` : ""}`, today: "📊 Today", items: "📦 Items", categories: "🗂️ Categories", customers: "👥 Customers", poster: "🔳 QR poster", import: "📷 Import menu (AI)", settings: "⚙️ Settings" }[t]}
             </button>
           ))}
         </div>
         {/* Orders stays mounted so alerts keep working while another tab is open */}
         <div style={{ display: tab === "orders" ? "block" : "none" }}>
-          <Orders client={client} token={token} currency={shop.currency} onNewOrder={onNewOrder} />
+          <Orders client={client} token={token} shop={shop} onNewOrder={onNewOrder} />
         </div>
+        {tab === "today" && <Today client={client} currency={shop.currency} />}
         {tab === "items" && <Items client={client} currency={shop.currency} />}
+        {tab === "categories" && <Categories client={client} />}
+        {tab === "customers" && <Customers client={client} currency={shop.currency} />}
+        {tab === "poster" && <Poster shop={shop} />}
         {toast && <div className="toast" onClick={() => { setTab("orders"); setToast(""); }}>{toast}</div>}
         {tab === "import" && <ImportMenu client={client} onDone={() => setTab("items")} />}
         {tab === "settings" && <Settings client={client} shop={shop} onSaved={setShop} />}
@@ -62,22 +67,6 @@ export default function Admin() {
 }
 
 type Client = ReturnType<typeof admin>;
-
-function Login({ error, onLogin }: { error: string; onLogin: (t: string) => void }) {
-  const [value, setValue] = useState("");
-  return (
-    <div className="page" style={{ maxWidth: 420, paddingTop: 80 }}>
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>🛍️ ShopChat dashboard</h2>
-        <label>Admin token (ADMIN_TOKEN in server/.env)</label>
-        <input type="password" value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && onLogin(value)} />
-        {error && <div className="error">{error}</div>}
-        <div className="spacer" />
-        <button className="btn block" onClick={() => onLogin(value)}>Log in</button>
-      </div>
-    </div>
-  );
-}
 
 // ---------------- Orders ----------------
 const NEXT: Record<string, { status: string; label: string }[]> = {
@@ -118,7 +107,8 @@ function flashTitle(text: string) {
   window.addEventListener("focus", stop);
 }
 
-function Orders({ client, token, currency, onNewOrder }: { client: Client; token: string; currency: string; onNewOrder: (code: string) => void }) {
+function Orders({ client, token, shop, onNewOrder }: { client: Client; token: string; shop: Shop; onNewOrder: (code: string) => void }) {
+  const currency = shop.currency;
   const [orders, setOrders] = useState<AdminOrder[]>([]);
   const [filter, setFilter] = useState<"open" | "all">("open");
   const [error, setError] = useState("");
@@ -213,6 +203,7 @@ function Orders({ client, token, currency, onNewOrder }: { client: Client; token
                   {n.label}
                 </button>
               ))}
+              <button className="btn small light" onClick={() => printSlip(o, shop)} title="Print order slip">🖨️ Print</button>
               <button className="btn small light" onClick={() => update(o.id, { paymentStatus: o.paymentStatus === "paid" ? "unpaid" : "paid" })}>
                 {o.paymentStatus === "paid" ? "✅ Paid" : "Mark paid"}
               </button>
@@ -247,6 +238,18 @@ function Items({ client, currency }: { client: Client; currency: string }) {
   }
 
   const shown = items.filter((i) => i.name.toLowerCase().includes(q.toLowerCase()));
+  async function move(i: AdminItem, dir: -1 | 1) {
+    // move within the same category, keeping the overall list order
+    const same = items.filter((x) => x.categoryId === i.categoryId);
+    const k = same.findIndex((x) => x.id === i.id);
+    const other = same[k + dir];
+    if (!other) return;
+    const next = [...items];
+    const a = next.findIndex((x) => x.id === i.id), b = next.findIndex((x) => x.id === other.id);
+    [next[a], next[b]] = [next[b], next[a]];
+    setItems(next);
+    await client.orderItems(next.map((x) => x.id)).catch((e) => { setError(e.message); load(); });
+  }
   return (
     <>
       <div className="toolbar">
@@ -257,7 +260,7 @@ function Items({ client, currency }: { client: Client; currency: string }) {
       {error && <div className="error">{error}</div>}
       <div className="card" style={{ overflowX: "auto" }}>
         <table>
-          <thead><tr><th>Item</th><th>Category</th><th>Price</th><th>In stock</th><th></th></tr></thead>
+          <thead><tr><th>Item</th><th>Category</th><th>Price</th><th>In stock</th><th>Order</th><th></th></tr></thead>
           <tbody>
             {shown.map((i) => (
               <tr key={i.id}>
@@ -265,6 +268,10 @@ function Items({ client, currency }: { client: Client; currency: string }) {
                 <td>{i.category ?? <span className="muted">–</span>}</td>
                 <td>{i.variants.length ? i.variants.map((v) => `${v.name} ${money(v.price, currency)}`).join(" · ") : money(i.price, currency)}</td>
                 <td><label className="switch"><input type="checkbox" checked={i.isAvailable} onChange={() => toggle(i)} />{i.isAvailable ? "Yes" : "No"}</label></td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  <button className="btn small light" disabled={!!q} onClick={() => move(i, -1)} aria-label="Move up">↑</button>{" "}
+                  <button className="btn small light" disabled={!!q} onClick={() => move(i, 1)} aria-label="Move down">↓</button>
+                </td>
                 <td style={{ whiteSpace: "nowrap" }}>
                   <button className="btn small light" onClick={() => setEditing({
                     id: i.id, name: i.name, category: i.category ?? "", description: i.description ?? "", price: String(i.price),
@@ -465,7 +472,9 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
     pickupEnabled: shop.pickupEnabled, deliveryEnabled: shop.deliveryEnabled,
     deliveryFee: String(shop.deliveryFee ?? 0), freeDeliveryAbove: shop.freeDeliveryAbove == null ? "" : String(shop.freeDeliveryAbove),
     minOrder: String(shop.minOrder ?? 0),
+    logoUrl: shop.logoUrl ?? "", themeColor: shop.themeColor ?? "#075e54", tagline: shop.tagline ?? "", dailySummary: shop.dailySummary,
   });
+  const [uploading, setUploading] = useState(false);
   const [msg, setMsg] = useState("");
   const set = (patch: Partial<typeof f>) => setF((x) => ({ ...x, ...patch }));
   async function save() {
@@ -478,6 +487,8 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         deliveryFee: Number(f.deliveryFee || 0),
         freeDeliveryAbove: f.freeDeliveryAbove === "" ? null : Number(f.freeDeliveryAbove),
         minOrder: Number(f.minOrder || 0),
+        logoUrl: f.logoUrl || null,
+        tagline: f.tagline || null,
       }));
       setMsg("Saved ✅");
     } catch (e: any) {
@@ -487,6 +498,7 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
   const timezones = ["Asia/Kolkata", "Asia/Dubai", "Asia/Riyadh", "Asia/Qatar", "Asia/Muscat", "Asia/Kuwait", "Asia/Bahrain"];
   if (!timezones.includes(f.timezone)) timezones.push(f.timezone);
   return (
+    <>
     <div className="card" style={{ maxWidth: 560 }}>
       <h3 style={{ marginTop: 0 }}>Shop</h3>
       <label>Shop name</label>
@@ -524,12 +536,45 @@ function Settings({ client, shop, onSaved }: { client: Client; shop: Shop; onSav
         <div><label>Minimum order</label><input type="number" min="0" value={f.minOrder} onChange={(e) => set({ minOrder: e.target.value })} placeholder="0 = none" /></div>
       </div>
 
+      <h3>Store look</h3>
+      <label>Tagline (optional)</label>
+      <input value={f.tagline} maxLength={80} onChange={(e) => set({ tagline: e.target.value })} placeholder="e.g. Home-style Kerala food since 2010" />
+      <div className="row" style={{ alignItems: "end" }}>
+        <div>
+          <label>Logo</label>
+          <div className="photo-pick">
+            {f.logoUrl ? <img src={f.logoUrl} alt="" /> : <div className="photo-empty">🏪</div>}
+            <div>
+              <label className="btn small light" style={{ display: "inline-block", margin: 0 }}>
+                {uploading ? "Uploading…" : f.logoUrl ? "Change" : "Upload logo"}
+                <input type="file" accept="image/jpeg,image/png,image/webp" hidden disabled={uploading} onChange={async (e) => {
+                  const file = e.target.files?.[0]; e.target.value = "";
+                  if (!file) return;
+                  setUploading(true);
+                  try { set({ logoUrl: (await client.uploadPhoto(await shrinkImage(file))).url }); } catch (err: any) { setMsg(err.message); } finally { setUploading(false); }
+                }} />
+              </label>{" "}
+              {f.logoUrl && <button className="btn small light" onClick={() => set({ logoUrl: "" })}>Remove</button>}
+            </div>
+          </div>
+        </div>
+        <div style={{ flex: "0 0 140px" }}>
+          <label>Brand colour</label>
+          <input type="color" value={f.themeColor} onChange={(e) => set({ themeColor: e.target.value })} style={{ height: 44, padding: 4 }} />
+        </div>
+      </div>
+
+      <h3>Daily summary</h3>
+      <label className="switch"><input type="checkbox" checked={f.dailySummary} onChange={(e) => set({ dailySummary: e.target.checked })} /> Send me a sales summary on WhatsApp after closing time (or 10 pm)</label>
+
       <div className="spacer" />
       <button className="btn" onClick={save}>Save settings</button> <span className="muted">{msg}</span>
       <p className="muted" style={{ fontSize: ".85rem" }}>
-        Tip: the owner can also send WhatsApp commands to the shop number: <code>out biryani</code>, <code>in biryani</code>, <code>price porotta 15</code>, <code>orders</code>, <code>close</code>, <code>open</code>.
+        Tip: you can also send WhatsApp commands to the shop number: <code>out biryani</code>, <code>in biryani</code>, <code>price porotta 15</code>, <code>orders</code>, <code>close</code>, <code>open</code>.
       </p>
     </div>
+    <WhatsAppTemplates client={client} />
+    </>
   );
 }
 

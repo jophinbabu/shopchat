@@ -1,6 +1,5 @@
-import { Router, type Request, type Response, type NextFunction } from "express";
+import { Router } from "express";
 import multer from "multer";
-import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import * as repo from "../repo.js";
 import { config } from "../config.js";
@@ -10,6 +9,9 @@ import { notifyCustomerStatus } from "../lib/notify.js";
 import { events } from "../lib/events.js";
 import { HHMM } from "../lib/shopRules.js";
 import { saveUpload, UploadError } from "../lib/uploads.js";
+import { requireAdmin } from "./auth.js";
+import { dayRange, localDate, ordersCsv, summarize } from "../lib/reports.js";
+import { createMissingTemplates, templateStatuses } from "../lib/templates.js";
 
 /**
  * Owner dashboard API. MVP: one shop per server (DEFAULT_SHOP_SLUG), protected by ADMIN_TOKEN.
@@ -18,16 +20,6 @@ import { saveUpload, UploadError } from "../lib/uploads.js";
 export const adminRouter = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
 
-function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  // The live-updates stream uses EventSource, which cannot send headers, so it passes ?token=.
-  const raw = req.header("x-admin-token") ?? (req.path === "/events" ? req.query.token : "") ?? "";
-  const given = Buffer.from(String(raw));
-  const expected = Buffer.from(config.adminToken);
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-    return res.status(401).json({ error: "Wrong admin token" });
-  }
-  next();
-}
 adminRouter.use(requireAdmin);
 
 async function currentShop() {
@@ -69,6 +61,11 @@ const ShopPatch = z.object({
   deliveryFee: z.number().min(0).max(100000).optional(),
   freeDeliveryAbove: z.number().min(0).max(1000000).nullable().optional(),
   minOrder: z.number().min(0).max(1000000).optional(),
+  logoUrl: z.union([z.string().url().max(500), z.string().regex(/^\/uploads\/[a-f0-9]{24}\.(jpg|png|webp)$/), z.literal("")]).nullable().optional()
+    .transform((v) => (v === undefined ? undefined : v || null)),
+  themeColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, "Pick a colour like #075e54").optional(),
+  tagline: z.string().trim().max(80).nullable().optional(),
+  dailySummary: z.boolean().optional(),
 });
 adminRouter.patch("/shop", async (req, res) => {
   const shop = await currentShop();
@@ -203,4 +200,91 @@ adminRouter.get("/events", async (req, res) => {
     clearInterval(ping);
     unsubscribe();
   });
+});
+
+
+// ---------- categories ----------
+adminRouter.get("/categories", async (_req, res) => {
+  const shop = await currentShop();
+  res.json(await repo.categoriesWithCounts(shop.id));
+});
+
+adminRouter.post("/categories", async (req, res) => {
+  const shop = await currentShop();
+  const { name } = z.object({ name: z.string().trim().min(1).max(60) }).parse(req.body);
+  await repo.categoryIdFor(shop.id, name);
+  res.status(201).json(await repo.categoriesWithCounts(shop.id));
+});
+
+adminRouter.patch("/categories/:id", async (req, res) => {
+  const shop = await currentShop();
+  const { name } = z.object({ name: z.string().trim().min(1).max(60) }).parse(req.body);
+  try {
+    const row = await repo.renameCategory(shop.id, Number(req.params.id), name);
+    if (!row) return res.status(404).json({ error: "Category not found" });
+    res.json(row);
+  } catch {
+    res.status(409).json({ error: "A category with that name already exists" });
+  }
+});
+
+adminRouter.delete("/categories/:id", async (req, res) => {
+  const shop = await currentShop();
+  if (!(await repo.deleteCategory(shop.id, Number(req.params.id)))) return res.status(404).json({ error: "Category not found" });
+  res.json({ ok: true });
+});
+
+const Ids = z.object({ ids: z.array(z.number().int()).max(1000) });
+adminRouter.put("/categories-order", async (req, res) => {
+  const shop = await currentShop();
+  await repo.reorder("categories", shop.id, Ids.parse(req.body).ids);
+  res.json({ ok: true });
+});
+adminRouter.put("/items-order", async (req, res) => {
+  const shop = await currentShop();
+  await repo.reorder("items", shop.id, Ids.parse(req.body).ids);
+  res.json({ ok: true });
+});
+
+// ---------- customers ----------
+adminRouter.get("/customers", async (_req, res) => {
+  const shop = await currentShop();
+  res.json(await repo.customers(shop.id));
+});
+
+// ---------- daily summary & export ----------
+const DateQ = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() });
+
+adminRouter.get("/summary", async (req, res) => {
+  const shop = await currentShop();
+  const date = DateQ.parse(req.query).date ?? localDate(new Date(), shop.timezone);
+  const { from, to } = dayRange(date, shop.timezone);
+  const orders = await repo.ordersBetween(shop.id, from, to);
+  res.json({ date, ...summarize(orders, shop.timezone) });
+});
+
+adminRouter.get("/orders.csv", async (req, res) => {
+  const shop = await currentShop();
+  const q = z.object({ from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }).parse(req.query);
+  const from = dayRange(q.from, shop.timezone).from;
+  const to = dayRange(q.to, shop.timezone).to;
+  const orders = await repo.ordersBetween(shop.id, from, to);
+  res.set({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="orders-${q.from}-to-${q.to}.csv"` });
+  res.send(ordersCsv(orders, shop.timezone));
+});
+
+// ---------- WhatsApp templates ----------
+adminRouter.get("/whatsapp/templates", async (_req, res) => {
+  try {
+    res.json(await templateStatuses());
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+adminRouter.post("/whatsapp/templates", async (_req, res) => {
+  try {
+    res.json(await createMissingTemplates());
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
 });

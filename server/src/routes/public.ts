@@ -5,6 +5,7 @@ import { priceCart, PricingError, orderCode } from "../lib/pricing.js";
 import { upiLink } from "../lib/upi.js";
 import { applyShopRules, closedMessage, openNow, RuleError } from "../lib/shopRules.js";
 import { events } from "../lib/events.js";
+import { hit } from "../lib/rateLimit.js";
 import { notifyCustomerConfirmation, notifyOwnerNewOrder } from "../lib/notify.js";
 
 export const publicRouter = Router();
@@ -28,6 +29,9 @@ publicRouter.get("/shops/:slug/menu", async (req, res) => {
       deliveryFee: shop.deliveryFee,
       freeDeliveryAbove: shop.freeDeliveryAbove,
       minOrder: shop.minOrder,
+      logoUrl: shop.logoUrl,
+      themeColor: shop.themeColor,
+      tagline: shop.tagline,
     },
     categories: menu.categories.map((c) => ({ id: c.id, name: c.name })),
     items: menu.items.map((i) => ({
@@ -54,6 +58,7 @@ const OrderBody = z.object({
   fulfilment: z.enum(["pickup", "delivery"]).default("pickup"),
   address: z.string().trim().max(300).optional().nullable(),
   note: z.string().trim().max(300).optional().nullable(),
+  website: z.string().optional(), // honeypot: hidden field real people leave empty
   items: z
     .array(z.object({ itemId: z.number().int(), variantId: z.number().int().nullable().optional(), qty: z.number().int() }))
     .min(1, "Cart is empty")
@@ -69,6 +74,13 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
   const parsed = OrderBody.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid order" });
   const body = parsed.data;
+  if (body.website) return res.status(400).json({ error: "Invalid order" }); // bot filled the hidden field
+
+  // Spam protection: max 20 orders per 10 min from one network, 5 per 10 min per phone number.
+  const ip = req.ip ?? "unknown";
+  if (!hit(`order:ip:${ip}`, 20, 10 * 60_000) || !hit(`order:phone:${body.customerPhone}`, 5, 10 * 60_000)) {
+    return res.status(429).json({ error: "Too many orders in a short time. Please wait a few minutes or call the shop." });
+  }
   if (body.fulfilment === "delivery" && !body.address) return res.status(400).json({ error: "Address is required for delivery" });
 
   // Indian numbers typed without country code: assume +91 for INR shops.
@@ -111,6 +123,8 @@ publicRouter.post("/shops/:slug/orders", async (req, res) => {
     priced.lines,
   );
 
+  repo.touchContact(shop.id, customerPhone, { name: body.customerName }).catch((e) => console.error(e));
+
   // Notifications must never break order placement.
   Promise.allSettled([notifyOwnerNewOrder(shop, order), notifyCustomerConfirmation(shop, order)]);
   events.emitOrder(shop.id, { type: "order.created", orderId: order.id, code: order.code });
@@ -125,7 +139,7 @@ publicRouter.get("/orders/:code", async (req, res) => {
   res.json(publicOrder(order, order.shop));
 });
 
-function publicOrder(order: repo.OrderWithItems, shop: { name: string; currency: string; upiId: string | null }) {
+function publicOrder(order: repo.OrderWithItems, shop: { name: string; slug: string; currency: string; upiId: string | null }) {
   return {
     code: order.code,
     status: order.status,
@@ -137,7 +151,8 @@ function publicOrder(order: repo.OrderWithItems, shop: { name: string; currency:
     createdAt: order.createdAt,
     currency: shop.currency,
     shopName: shop.name,
-    items: order.items.map((i) => ({ name: i.name, qty: i.qty, unitPrice: i.unitPrice })),
+    items: order.items.map((i) => ({ itemId: i.itemId, name: i.name, qty: i.qty, unitPrice: i.unitPrice })),
+    shopSlug: (shop as { slug?: string }).slug ?? null,
     upiLink:
       shop.upiId && shop.currency === "INR"
         ? upiLink({ upiId: shop.upiId, payeeName: shop.name, amount: order.total, note: `Order ${order.code}` })

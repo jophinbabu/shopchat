@@ -40,3 +40,5 @@ services:
         generateValue: true
       - key: WHATSAPP_GRAPH_VERSION
         value: v21.0
+      - key: WHATSAPP_WABA_ID
+        value: "1703142304771977" # WhatsApp Business Account ID (not secret), used to create message templates

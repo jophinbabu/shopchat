@@ -1,7 +1,7 @@
-import { and, asc, desc, eq, gte, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { db, schema } from "./db.js";
 
-const { shops, categories, items, itemVariants, orders, orderItems } = schema;
+const { shops, categories, items, itemVariants, orders, orderItems, contacts, sessions, loginCodes } = schema;
 
 export type Shop = typeof shops.$inferSelect;
 export type ItemRow = typeof items.$inferSelect;
@@ -191,4 +191,97 @@ export async function ensureDefaultShop(env: { slug: string; name: string; owner
   const id = orphan && !(await db.query.shops.findFirst({ where: eq(shops.id, orphan.shopId) })) ? orphan.shopId : undefined;
   const [row] = await db.insert(shops).values({ ...(id ? { id } : {}), ...env }).returning();
   return row;
+}
+
+
+// ---------- contacts (customers) ----------
+/** Record a contact; inbound=true when they just messaged us on WhatsApp (opens the 24-hour window). */
+export async function touchContact(shopId: number, phone: string, opts: { name?: string | null; inbound?: boolean } = {}) {
+  const set: Partial<typeof contacts.$inferInsert> = {};
+  if (opts.name) set.name = opts.name;
+  if (opts.inbound) set.lastInboundAt = new Date();
+  await db
+    .insert(contacts)
+    .values({ shopId, phone, name: opts.name ?? null, lastInboundAt: opts.inbound ? new Date() : null })
+    .onConflictDoUpdate({ target: [contacts.shopId, contacts.phone], set: Object.keys(set).length ? set : { phone } });
+}
+
+/** True if this person messaged the shop in the last ~24 h, so a normal (free-form) message is allowed. */
+export async function inServiceWindow(shopId: number, phone: string) {
+  const c = await db.query.contacts.findFirst({ where: and(eq(contacts.shopId, shopId), eq(contacts.phone, phone)) });
+  return Boolean(c?.lastInboundAt && Date.now() - c.lastInboundAt.getTime() < 23.5 * 3600 * 1000);
+}
+
+export async function customers(shopId: number) {
+  const rows = await db
+    .select({
+      phone: orders.customerPhone,
+      name: sql<string>`max(${orders.customerName})`,
+      orders: sql<number>`count(*)`,
+      spent: sql<number>`coalesce(sum(case when ${orders.status} != 'cancelled' then ${orders.total} else 0 end), 0)`,
+      lastOrderAt: sql<number>`max(${orders.createdAt})`,
+    })
+    .from(orders)
+    .where(eq(orders.shopId, shopId))
+    .groupBy(orders.customerPhone)
+    .orderBy(desc(sql`max(${orders.createdAt})`))
+    .limit(500);
+  return rows.map((r) => ({ ...r, orders: Number(r.orders), spent: Number(r.spent), lastOrderAt: new Date(Number(r.lastOrderAt)) }));
+}
+
+// ---------- sessions & login codes ----------
+export async function createSession(shopId: number, tokenHash: string, days = 30) {
+  await db.insert(sessions).values({ tokenHash, shopId, expiresAt: new Date(Date.now() + days * 86400_000) });
+  await db.delete(sessions).where(lt(sessions.expiresAt, new Date())); // tidy up old ones
+}
+export const findSession = (tokenHash: string) => db.query.sessions.findFirst({ where: eq(sessions.tokenHash, tokenHash) });
+export const deleteSession = (tokenHash: string) => db.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
+
+export async function saveLoginCode(shopId: number, codeHash: string) {
+  await db.delete(loginCodes).where(eq(loginCodes.shopId, shopId)); // only the newest code is valid
+  await db.insert(loginCodes).values({ shopId, codeHash, expiresAt: new Date(Date.now() + 10 * 60_000) });
+}
+export const latestLoginCode = (shopId: number) =>
+  db.query.loginCodes.findFirst({ where: eq(loginCodes.shopId, shopId), orderBy: [desc(loginCodes.createdAt)] });
+export const bumpLoginAttempts = (id: number, attempts: number) => db.update(loginCodes).set({ attempts }).where(eq(loginCodes.id, id));
+export const clearLoginCodes = (shopId: number) => db.delete(loginCodes).where(eq(loginCodes.shopId, shopId));
+
+// ---------- categories & sorting ----------
+export async function categoriesWithCounts(shopId: number) {
+  const cats = await db.query.categories.findMany({ where: eq(categories.shopId, shopId), orderBy: [asc(categories.sortOrder), asc(categories.name)] });
+  const counts = await db
+    .select({ categoryId: items.categoryId, n: sql<number>`count(*)` })
+    .from(items)
+    .where(eq(items.shopId, shopId))
+    .groupBy(items.categoryId);
+  const byId = new Map(counts.map((c) => [c.categoryId, Number(c.n)]));
+  return cats.map((c) => ({ ...c, itemCount: byId.get(c.id) ?? 0 }));
+}
+
+export async function renameCategory(shopId: number, id: number, name: string) {
+  const rows = await db.update(categories).set({ name }).where(and(eq(categories.id, id), eq(categories.shopId, shopId))).returning();
+  return rows[0] ?? null;
+}
+
+/** Deletes a category; its items move to "Other" (no category). */
+export async function deleteCategory(shopId: number, id: number) {
+  const rows = await db.delete(categories).where(and(eq(categories.id, id), eq(categories.shopId, shopId))).returning();
+  return rows.length > 0;
+}
+
+/** Saves a new order: ids[0] gets sortOrder 0, ids[1] gets 1, ... */
+export async function reorder(table: "categories" | "items", shopId: number, ids: number[]) {
+  const t = table === "categories" ? categories : items;
+  await db.transaction(async (tx) => {
+    for (const [i, id] of ids.entries()) await tx.update(t).set({ sortOrder: i }).where(and(eq(t.id, id), eq(t.shopId, shopId)));
+  });
+}
+
+// ---------- reports ----------
+export async function ordersBetween(shopId: number, from: Date, to: Date) {
+  return db.query.orders.findMany({
+    where: and(eq(orders.shopId, shopId), gte(orders.createdAt, from), lt(orders.createdAt, to)),
+    with: { items: true },
+    orderBy: [asc(orders.createdAt)],
+  });
 }

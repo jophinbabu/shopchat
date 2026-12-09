@@ -109,11 +109,26 @@ Nothing is saved until the owner reviews it (AI can misread prices).
 
 Database changes are applied automatically every time the server starts (migration files in `server/drizzle/`). They only add things and never delete your data. To change the database yourself: edit `server/src/schema.ts`, run `npm run db:generate --prefix server`, then restart.
 
-## 6. What to build next
+## 6. Owner tools
 
-- Multi-shop SaaS: owner sign-up with WhatsApp OTP, one dashboard per shop
-- WhatsApp message templates for order alerts + "order again" reminders
-- Payment gateway (Razorpay for India, Stripe / Telr for UAE) with automatic "paid" status
-- Coupons and discounts
-- Daily sales summary sent to the owner on WhatsApp
-- Credit ledger (KadaBook) for regular customers
+| Tab | What it does |
+|---|---|
+| 🧾 Orders | Live orders with sound alerts, accept / ready / complete, mark paid, **🖨️ Print** a kitchen slip (58/80 mm thermal printers or A4) |
+| 📊 Today | Sales, orders, average order, top items, orders by hour for any day; **export orders to Excel (CSV)** |
+| 📦 Items / 🗂️ Categories | Add items with photos, out of stock switch, rename and reorder categories and items (↑ ↓) |
+| 👥 Customers | Everyone who ordered, how often and how much, one tap to WhatsApp them |
+| 🔳 QR poster | Printable A4 "Scan to order" poster with the shop's QR code |
+| ⚙️ Settings | Hours, delivery fee, minimum order, logo, brand colour, tagline, daily WhatsApp summary, **WhatsApp templates** |
+
+**Login:** a 6-digit code on the owner's WhatsApp, or the `ADMIN_TOKEN` password as a backup. Sessions last 30 days and end on "Log out".
+
+**WhatsApp 24-hour rule:** normal messages are only allowed within 24 hours of the person's last message to the shop. ShopChat sends a normal message when it can and a Meta-approved template otherwise. Click **Settings → Set up WhatsApp templates** once (needs `WHATSAPP_WABA_ID`), then wait for Meta to approve them.
+
+**Spam protection:** max 5 orders per phone number and 20 per network every 10 minutes, plus a hidden field that catches bots.
+
+## 7. What to build next
+
+- Malayalam / Arabic store text
+- Install the dashboard as a phone app (PWA)
+- Coupons, online payments (Razorpay / Stripe)
+- Multi-shop sign-up

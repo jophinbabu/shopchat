@@ -1,11 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, money, type Menu, type MenuItem, deliveryFeeFor, type ShopPublic } from "../api";
 
 type CartKey = string; // `${itemId}:${variantId ?? ""}`
 interface CartLine { item: MenuItem; variantId: number | null; qty: number }
 
 const keyOf = (itemId: number, variantId: number | null) => `${itemId}:${variantId ?? ""}`;
+
+/** The customer's details are remembered on their own phone (never sent anywhere until they order). */
+const ME_KEY = "shopchat_me";
+interface Me { name: string; phone: string; address: string }
+function loadMe(): Me {
+  try {
+    return { name: "", phone: "", address: "", ...JSON.parse(localStorage.getItem(ME_KEY) ?? "{}") };
+  } catch {
+    return { name: "", phone: "", address: "" };
+  }
+}
+function saveMe(me: Me) {
+  try { localStorage.setItem(ME_KEY, JSON.stringify(me)); } catch { /* private mode: ignore */ }
+}
 
 export default function Store() {
   const { slug = "demo-shop" } = useParams();
@@ -16,10 +30,34 @@ export default function Store() {
   const [search, setSearch] = useState("");
   const [cart, setCart] = useState<Record<CartKey, CartLine>>({});
   const [checkout, setCheckout] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const [notice, setNotice] = useState("");
 
   useEffect(() => {
     api.menu(slug).then(setMenu).catch((e) => setError(e.message));
   }, [slug]);
+
+  // "Order again": /s/<slug>?reorder=<code> fills the cart with that order's items (current prices).
+  const reorder = params.get("reorder");
+  useEffect(() => {
+    if (!menu || !reorder) return;
+    api.order(reorder).then((o) => {
+      const next: Record<CartKey, CartLine> = {};
+      let missing = 0;
+      for (const line of o.items) {
+        const item = menu.items.find((i) => i.id === line.itemId);
+        if (!item || !item.isAvailable) { missing++; continue; }
+        const variant = item.variants.find((v) => line.name.endsWith(`(${v.name})`));
+        if (item.variants.length && !variant) { missing++; continue; }
+        const k = keyOf(item.id, variant?.id ?? null);
+        next[k] = { item, variantId: variant?.id ?? null, qty: Math.min(99, (next[k]?.qty ?? 0) + line.qty) };
+      }
+      setCart(next);
+      setNotice(missing ? `Added your last order. ${missing} item(s) are no longer available.` : "Added your last order to the cart.");
+      if (Object.keys(next).length) setCheckout(true);
+    }).catch(() => setNotice("Couldn't load that order."))
+      .finally(() => setParams({}, { replace: true }));
+  }, [menu, reorder, setParams]);
 
   const currency = menu?.shop.currency ?? "INR";
 
@@ -61,19 +99,24 @@ export default function Store() {
 
   return (
     <>
-      <header className="topbar">
-        <div>
-          <h1>{menu.shop.name}</h1>
-          <small>
-            {menu.shop.isOpen ? "Open" : "Closed"}
-            {menu.shop.openTime && menu.shop.closeTime ? ` · ${menu.shop.openTime}–${menu.shop.closeTime}` : ""}
-          </small>
+      <header className="topbar" style={{ background: menu.shop.themeColor || undefined }}>
+        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+          {menu.shop.logoUrl && <img className="logo" src={menu.shop.logoUrl} alt="" />}
+          <div>
+            <h1>{menu.shop.name}</h1>
+            <small>
+              {menu.shop.tagline ? `${menu.shop.tagline} · ` : ""}
+              {menu.shop.isOpen ? "Open" : "Closed"}
+              {menu.shop.openTime && menu.shop.closeTime ? ` · ${menu.shop.openTime}–${menu.shop.closeTime}` : ""}
+            </small>
+          </div>
         </div>
-        <span style={{ fontSize: 26 }}>🛍️</span>
+        {!menu.shop.logoUrl && <span style={{ fontSize: 26 }}>🛍️</span>}
       </header>
       <div className="page">
         {!menu.shop.isOpen && <div className="notice">{menu.shop.closedMessage ?? "We're closed right now"}. You can browse, but ordering is paused.</div>}
         <ShopInfo shop={menu.shop} />
+        {notice && <div className="notice">{notice}</div>}
         <div className="spacer" />
         <input placeholder="Search items…" value={search} onChange={(e) => setSearch(e.target.value)} />
         <div className="tabs">
@@ -185,13 +228,16 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
   onClose: () => void;
   onDone: (code: string) => void;
 }) {
-  const [name, setName] = useState("");
-  const [phone, setPhone] = useState("");
+  const me = useMemo(loadMe, []);
+  const [name, setName] = useState(me.name);
+  const [phone, setPhone] = useState(me.phone);
+  const [remember, setRemember] = useState(true);
+  const [website, setWebsite] = useState(""); // hidden spam trap
   const [fulfilment, setFulfilment] = useState<"pickup" | "delivery">(shop.pickupEnabled ? "pickup" : "delivery");
   const fee = deliveryFeeFor(shop, fulfilment, subtotal);
   const total = subtotal + fee;
   const shortBy = shop.minOrder > 0 ? shop.minOrder - subtotal : 0;
-  const [address, setAddress] = useState("");
+  const [address, setAddress] = useState(me.address);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -207,7 +253,10 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
         address: fulfilment === "delivery" ? address : null,
         note,
         items: lines.map((l) => ({ itemId: l.item.id, variantId: l.variantId, qty: l.qty })),
+        website,
       });
+      if (remember) saveMe({ name, phone, address });
+      else localStorage.removeItem(ME_KEY);
       onDone(order.code);
     } catch (e: any) {
       setError(e.message);
@@ -277,6 +326,8 @@ function Checkout({ slug, currency, lines, subtotal, shop, onChange, onClose, on
             <textarea value={address} onChange={(e) => setAddress(e.target.value)} placeholder="House, street, landmark" />
           </>
         )}
+        <input className="hp" tabIndex={-1} autoComplete="off" aria-hidden="true" value={website} onChange={(e) => setWebsite(e.target.value)} name="website" />
+        <label className="switch" style={{ marginTop: 8 }}><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember my details on this phone</label>
         <label>Note for the shop (optional)</label>
         <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Less spicy, extra sauce…" />
 

@@ -32,6 +32,7 @@ webhookRouter.post("/", async (req, res) => {
 export async function handleMessage(msg: IncomingMessage) {
   const shop = await repo.getShopBySlug(config.defaultShopSlug);
   if (!shop) return;
+  await repo.touchContact(shop.id, msg.from, { name: msg.name, inbound: true }); // opens the 24-hour reply window
   const storeUrl = `${config.publicBaseUrl}/s/${shop.slug}`;
 
   // ----- owner commands -----

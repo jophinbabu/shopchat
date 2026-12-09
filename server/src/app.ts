@@ -7,6 +7,7 @@ import { ZodError } from "zod";
 import { publicRouter } from "./routes/public.js";
 import { adminRouter } from "./routes/admin.js";
 import { webhookRouter } from "./routes/webhook.js";
+import { authRouter } from "./routes/auth.js";
 import { getUpload } from "./lib/uploads.js";
 import { privacyHtml } from "./privacy.js";
 import { config } from "./config.js";
@@ -14,11 +15,13 @@ import * as repo from "./repo.js";
 
 export function createApp() {
   const app = express();
+  app.set("trust proxy", 1); // behind Render's proxy: req.ip is the real visitor IP
   app.use(cors());
   app.use(express.json({ limit: "2mb" }));
 
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
   app.use("/api", publicRouter);
+  app.use("/api/auth", authRouter);
   app.use("/api/admin", adminRouter);
   app.use("/webhook/whatsapp", webhookRouter);
   app.get(["/privacy", "/privacy-policy"], async (_req, res) => {

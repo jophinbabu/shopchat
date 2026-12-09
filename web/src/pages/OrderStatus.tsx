@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { api, money, type PublicOrder } from "../api";
 
 const STEPS = ["new", "accepted", "ready", "completed"];
@@ -73,6 +73,11 @@ export default function OrderStatus() {
           </>
         )}
         <p className="muted center" style={{ fontSize: ".85rem" }}>Updates are also sent to you on WhatsApp.</p>
+        {order.shopSlug && ["completed", "cancelled", "ready"].includes(order.status) && (
+          <Link className="btn block light" style={{ display: "block", textAlign: "center", textDecoration: "none" }} to={`/s/${order.shopSlug}?reorder=${order.code}`}>
+            🔁 Order again
+          </Link>
+        )}
       </div>
     </>
   );

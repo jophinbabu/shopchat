@@ -1,6 +1,12 @@
 import { config } from "../config.js";
+import * as repo from "../repo.js";
 import { wa } from "./whatsapp.js";
+import { TEMPLATES } from "./templates.js";
 
+/**
+ * Order notifications. WhatsApp rule: a normal message is only allowed within 24 hours of the
+ * person's last message to the shop. Outside that window we send an approved template instead.
+ */
 type OrderWithItems = {
   code: string;
   customerName: string;
@@ -12,7 +18,7 @@ type OrderWithItems = {
   deliveryFee?: number;
   items: { name: string; qty: number; unitPrice: number }[];
 };
-type ShopLite = { name: string; slug: string; ownerPhone: string; currency: string };
+type ShopLite = { id: number; name: string; slug: string; ownerPhone: string; currency: string };
 
 export const money = (n: number, currency: string) =>
   currency === "INR" ? `₹${n.toFixed(n % 1 ? 2 : 0)}` : `${currency} ${n.toFixed(2)}`;
@@ -30,31 +36,68 @@ export function orderSummary(order: OrderWithItems, currency: string): string {
     .join("\n");
 }
 
+/** Free-form text inside the 24 h window, otherwise the template. */
+async function smartSend(shopId: number, to: string, text: string, template: { name: string; params: string[] }) {
+  if (await repo.inServiceWindow(shopId, to)) return wa.text(to, text);
+  return wa.template(to, template.name, template.params);
+}
+
+const itemsShort = (o: OrderWithItems) => o.items.map((i) => `${i.qty} × ${i.name}`).join(", ").slice(0, 200);
+
 export async function notifyOwnerNewOrder(shop: ShopLite, order: OrderWithItems) {
-  await wa.text(
+  const dashboard = `${config.publicBaseUrl}/admin`;
+  await smartSend(
+    shop.id,
     shop.ownerPhone,
-    `🛒 *New order #${order.code}*\nFrom: ${order.customerName} (+${order.customerPhone})\n\n${orderSummary(order, shop.currency)}\n\nOpen dashboard: ${config.publicBaseUrl}/admin`,
+    `🛒 *New order #${order.code}*\nFrom: ${order.customerName} (+${order.customerPhone})\n\n${orderSummary(order, shop.currency)}\n\nOpen dashboard: ${dashboard}`,
+    { name: TEMPLATES.newOrder, params: [order.code, order.customerName, `+${order.customerPhone}`, itemsShort(order), money(order.total, shop.currency), dashboard] },
   );
 }
 
 export async function notifyCustomerConfirmation(shop: ShopLite, order: OrderWithItems) {
-  await wa.text(
+  const track = `${config.publicBaseUrl}/o/${order.code}`;
+  await smartSend(
+    shop.id,
     order.customerPhone,
-    `Thanks ${order.customerName}! 🙏 Your order *#${order.code}* at ${shop.name} is received.\n\n${orderSummary(order, shop.currency)}\n\nTrack it: ${config.publicBaseUrl}/o/${order.code}`,
+    `Thanks ${order.customerName}! 🙏 Your order *#${order.code}* at ${shop.name} is received.\n\n${orderSummary(order, shop.currency)}\n\nTrack it: ${track}`,
+    { name: TEMPLATES.orderReceived, params: [order.customerName, order.code, shop.name, money(order.total, shop.currency), track] },
   );
 }
 
 const STATUS_TEXT: Record<string, string> = {
-  accepted: "✅ has been accepted and is being prepared.",
-  ready: "🎉 is ready!",
-  completed: "is completed. Thank you for ordering!",
-  cancelled: "was cancelled by the shop. Please contact them for details.",
+  accepted: "It has been accepted and is being prepared.",
+  ready: "It is ready!",
+  completed: "It is completed. Thank you for ordering!",
+  cancelled: "It was cancelled by the shop. Please contact them for details.",
 };
 
 export async function notifyCustomerStatus(shop: ShopLite, order: OrderWithItems & { status: string }) {
-  const msg = STATUS_TEXT[order.status];
-  if (!msg) return;
-  const extra =
-    order.status === "ready" ? (order.fulfilment === "delivery" ? " It's on the way." : " You can pick it up now.") : "";
-  await wa.text(order.customerPhone, `Your order *#${order.code}* at ${shop.name} ${msg}${extra}`);
+  const base = STATUS_TEXT[order.status];
+  if (!base) return;
+  const extra = order.status === "ready" ? (order.fulfilment === "delivery" ? " It's on the way." : " You can pick it up now.") : "";
+  const track = `${config.publicBaseUrl}/o/${order.code}`;
+  await smartSend(shop.id, order.customerPhone, `Your order *#${order.code}* at ${shop.name}: ${base}${extra}`, {
+    name: TEMPLATES.orderUpdate,
+    params: [order.code, shop.name, `${base}${extra}`, track],
+  });
+}
+
+export async function notifyOwnerSummary(
+  shop: ShopLite,
+  dateLabel: string,
+  s: { orders: number; revenue: number; average: number; cancelled: number; topItems: { name: string; qty: number }[] },
+) {
+  const top = s.topItems[0] ? `${s.topItems[0].name} (${s.topItems[0].qty})` : "none";
+  const text = [
+    `📊 *${shop.name} – ${dateLabel}*`,
+    `Orders: ${s.orders}${s.cancelled ? ` (+${s.cancelled} cancelled)` : ""}`,
+    `Sales: ${money(s.revenue, shop.currency)}`,
+    `Average order: ${money(s.average, shop.currency)}`,
+    `Top items: ${s.topItems.slice(0, 3).map((i) => `${i.name} ×${i.qty}`).join(", ") || "none"}`,
+    `Details: ${config.publicBaseUrl}/admin`,
+  ].join("\n");
+  await smartSend(shop.id, shop.ownerPhone, text, {
+    name: TEMPLATES.dailySummary,
+    params: [shop.name, dateLabel, String(s.orders), money(s.revenue, shop.currency), top],
+  });
 }

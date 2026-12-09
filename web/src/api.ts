@@ -20,7 +20,8 @@ export interface ShopRules {
   freeDeliveryAbove: number | null;
   minOrder: number;
 }
-export interface ShopPublic extends ShopRules { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null }
+export interface Branding { logoUrl: string | null; themeColor: string; tagline: string | null }
+export interface ShopPublic extends ShopRules, Branding { name: string; slug: string; currency: string; isOpen: boolean; closedMessage: string | null }
 export interface Menu {
   shop: ShopPublic;
   categories: { id: number; name: string }[];
@@ -37,8 +38,9 @@ export interface PublicOrder {
   createdAt: string;
   currency: string;
   shopName: string;
-  items: { name: string; qty: number; unitPrice: number }[];
+  items: { itemId: number | null; name: string; qty: number; unitPrice: number }[];
   upiLink: string | null;
+  shopSlug: string | null;
 }
 export interface AdminItem extends Omit<MenuItem, "variants"> { category: string | null; variants: Variant[] }
 export interface AdminOrder {
@@ -57,9 +59,17 @@ export interface AdminOrder {
   createdAt: string;
   items: { id: number; name: string; qty: number; unitPrice: number }[];
 }
-export interface Shop extends ShopRules {
+export interface Shop extends ShopRules, Branding {
   id: number; slug: string; name: string; ownerPhone: string; currency: string; upiId: string | null; isOpen: boolean; timezone: string;
+  dailySummary: boolean;
 }
+export interface Category { id: number; name: string; sortOrder: number; itemCount: number }
+export interface Customer { phone: string; name: string; orders: number; spent: number; lastOrderAt: string }
+export interface Summary {
+  date: string; orders: number; cancelled: number; open: number; revenue: number; average: number; paid: number;
+  delivery: number; pickup: number; topItems: { name: string; qty: number; revenue: number }[]; byHour: number[];
+}
+export interface TemplateStatus { name: string; status: string; reason?: string }
 export interface DraftItem { name: string; category?: string | null; description?: string | null; price?: number | null; variants: { name: string; price: number }[] }
 
 async function request<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
@@ -71,6 +81,13 @@ async function request<T>(path: string, init: RequestInit = {}, token?: string):
   if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`);
   return data as T;
 }
+
+export const auth = {
+  password: (password: string) => request<{ token: string }>("/api/auth/password", { method: "POST", body: JSON.stringify({ password }) }),
+  requestCode: () => request<{ sentTo: string }>("/api/auth/code/request", { method: "POST", body: "{}" }),
+  verifyCode: (code: string) => request<{ token: string }>("/api/auth/code/verify", { method: "POST", body: JSON.stringify({ code }) }),
+  logout: (token: string) => request("/api/auth/logout", { method: "POST", body: "{}" }, token).catch(() => null),
+};
 
 export const api = {
   menu: (slug: string) => request<Menu>(`/api/shops/${slug}/menu`),
@@ -101,6 +118,24 @@ export const admin = (token: string) => ({
     return request<{ url: string }>("/api/admin/uploads", { method: "POST", body: fd }, token);
   },
   orders: () => request<AdminOrder[]>("/api/admin/orders", {}, token),
+  categories: () => request<Category[]>("/api/admin/categories", {}, token),
+  addCategory: (name: string) => request<Category[]>("/api/admin/categories", { method: "POST", body: JSON.stringify({ name }) }, token),
+  renameCategory: (id: number, name: string) => request(`/api/admin/categories/${id}`, { method: "PATCH", body: JSON.stringify({ name }) }, token),
+  deleteCategory: (id: number) => request(`/api/admin/categories/${id}`, { method: "DELETE" }, token),
+  orderCategories: (ids: number[]) => request("/api/admin/categories-order", { method: "PUT", body: JSON.stringify({ ids }) }, token),
+  orderItems: (ids: number[]) => request("/api/admin/items-order", { method: "PUT", body: JSON.stringify({ ids }) }, token),
+  customers: () => request<Customer[]>("/api/admin/customers", {}, token),
+  summary: (date?: string) => request<Summary>(`/api/admin/summary${date ? `?date=${date}` : ""}`, {}, token),
+  downloadCsv: async (from: string, to: string) => {
+    const res = await fetch(`/api/admin/orders.csv?from=${from}&to=${to}`, { headers: { "x-admin-token": token } });
+    if (!res.ok) throw new Error("Export failed");
+    const url = URL.createObjectURL(await res.blob());
+    const a = Object.assign(document.createElement("a"), { href: url, download: `orders-${from}-to-${to}.csv` });
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  templates: () => request<TemplateStatus[]>("/api/admin/whatsapp/templates", {}, token),
+  createTemplates: () => request<TemplateStatus[]>("/api/admin/whatsapp/templates", { method: "POST", body: "{}" }, token),
   updateOrder: (id: number, body: { status?: string; paymentStatus?: string }) =>
     request<AdminOrder>(`/api/admin/orders/${id}`, { method: "PATCH", body: JSON.stringify(body) }, token),
 });
